@@ -4,7 +4,9 @@ A small, working data system for a tradable index built from sources that update
 different speeds. It collects three inputs per artist, computes an index, publishes a value
 every 15 minutes, and can reproduce any value it has ever published.
 
-**All data in this repository is synthetic and seeded.** No external API is called.
+**The default run and every test use synthetic, seeded data and call no external API.**
+A separate live profile runs the same pipeline on four free real sources
+(see [Live data](#live-data)).
 
 ![Reddit outage: naive pipeline against this one](docs/outage.png)
 
@@ -39,7 +41,7 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.12 is installed automaticall
 
 ```bash
 uv sync
-uv run pytest                                   # 180 tests, about 20 seconds
+uv run pytest                                   # 336 tests, about 20 seconds
 
 # Seven simulated days, three artists, with injected failures. About 25 seconds.
 uv run index run --fresh --days 7 --faults config/faults_demo.yaml \
@@ -55,23 +57,39 @@ uv run python3 -m scripts.make_charts           # regenerate the two charts abov
 
 ## Architecture
 
-```text
- Job planner ──► jobs table ──► Worker ──► raw responses ──► observations
- (one slot per    (unique        (leases,    (kept for          (value, status,
-  source, artist,  per slot)      retries,    investigation)     three timestamps)
-  time)                           limits)                              │
-                                                                       ▼
- Formula registry ──────────► Tick engine ◄──────────────── as-of snapshot at T
- (immutable versions)         (status, value, lineage)      (the only read path)
-                                    │
-                                    ▼
-                    index_values + index_inputs  ──►  feed (ticks.jsonl, latest.json)
-                    (append-only system of record)
+```mermaid
+flowchart TD
+    subgraph Collection
+        direction LR
+        P["Job planner<br/>one slot per source, artist, time"] --> J[("jobs<br/>unique per slot")]
+        J --> W["Worker<br/>leases, retries, rate limits, breaker"]
+        A["Polled sources<br/>one adapter each"] --> W
+        S["Stream source<br/>live feed, written every 30 s"]
+    end
+
+    W --> R[("raw responses<br/>kept for investigation")]
+    S --> R
+    R --> O[("observations<br/>value, status, three timestamps")]
+
+    subgraph Publication
+        direction LR
+        SN["As-of snapshot at T<br/>the only read path"] --> E["Tick engine<br/>status, value, lineage"]
+        F[("Formula registry<br/>immutable versions")] --> E
+    end
+
+    O --> SN
+    E --> V[("index_values + index_inputs<br/>append-only system of record")]
+    V --> OF["Official feed<br/>every 15 minutes"]
+    V --> IF["Indicative feed<br/>every minute, optional"]
+    V -. "replay recomputes every value" .-> SN
 ```
 
 Everything runs on one event loop with an injected clock. A live run reads the wall clock;
 a simulated run jumps to the next scheduled event. The code under test is the same, so a
 week of operation, failures included, runs in seconds and is repeatable byte for byte.
+
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) goes through each part in detail, with a
+diagram per part and the format of everything passed between them.
 
 Storage is SQLite. One process needs transactions and unique constraints more than it
 needs analytical speed, and the schema moves to Postgres unchanged in shape.
@@ -167,6 +185,93 @@ Comparison of the two formulas in the chart above, for the same artist and data:
 Smoothing cuts noise by a factor of six and makes the index several times slower. The
 tooling exists so that trade-off is measured, not argued.
 
+## Live data
+
+The same pipeline runs on real data from four free sources that need no key. The live
+profile is a second set of config files; no pipeline code differs.
+
+```bash
+uv run index --profile live probe            # fetch every source once, write nothing
+uv run index --profile live live --once      # collect once, publish one tick
+uv run index --profile live live --hours 2   # collect and publish on the real clock
+uv run index --profile live replay           # recompute every published value
+uv run index --profile live freshness        # how old inputs were at each tick
+uv run index --profile stream live --hours 1 # same, with Bluesky read from its stream
+```
+
+What is free (checked 2026-12-12):
+
+| Wanted | Free access | Used here |
+|---|---|---|
+| YouTube | Channel RSS: the latest 15 uploads with view and rating counts. No keyword search | Views summed over the official channel's latest uploads |
+| Reddit | None without a login (403 and 429) | Bluesky posts in the last 24 hours stand in |
+| Spotify followers | Removed from the API in February 2026 | Deezer fan count stands in |
+| Wikipedia | Daily article views by people, about one day behind | Views on the latest complete day |
+
+The live metrics are not the three inputs of the baseline formula, so live runs use their
+own formula version, `formulas/live/live_v1.yaml`. Its weights are starting values, and
+live index levels are not comparable to the simulated ones.
+
+**Swapping a source** is an edit to one block of `config/live/sources.yaml`: the `adapter`
+line names the class to load. A new source is one adapter file (a `fetch` method and a
+pure `metrics_from_payload` parser) plus one config block.
+
+### What the live runs showed
+
+Three runs on 2026-12-12, three artists each: two hours of plain polling, then one hour
+each of polling with a late second fetch and of the Bluesky stream, side by side.
+
+| | Polling | Polling + late fetch | Stream |
+|---|---|---|---|
+| Official ticks published | 24, all OK | 12, all OK | 12, all OK |
+| Indicative values (every minute) | none | none | 180, all OK |
+| Collection jobs failed or retried | 0 of 42 | 0 of 42 | 0 of 15 |
+| Rate limits hit, alerts raised | 0 | 0 | 0 |
+| Replay mismatches | 0 | 0 | 0 |
+| Age of the Bluesky input at a tick (median) | 170 s | 17 s | 5 s |
+| Age of the YouTube input at the top of the hour | about 5 min | about 30 s | about 30 s |
+
+- **Every fetch finished within two seconds.** The original three- and five-minute head
+  starts were far more than needed for three artists.
+- **YouTube RSS counts are fresher than expected.** The view total changed at every hourly
+  collection. But the feed lists the latest 15 uploads, so the total falls when a new
+  upload pushes an old one out; it is not a steady counter.
+- **Bluesky counts move slowly for these artists.** About 65 to 75 posts a day for the two
+  larger artists and under 30 for the smallest, changing at roughly half of the
+  15-minute collections. A handful of posts moves the smallest artist's index.
+- **Bluesky is a weak stand-in for the largest artist.** Bad Bunny's post count is no
+  higher than Charli XCX's, so the live index separates them mainly through YouTube and
+  Deezer.
+- **Stream and search counts differ slightly.** After an hour the stream's count was one
+  to three posts below the search count taken twelve minutes earlier. The stream matches
+  the artist's name in the post text; what else the search matches is not established.
+- **Wikipedia is always about a day old.** Its age is measured from the day the data
+  covers, so the index shows it honestly instead of treating a fetch as fresh.
+
+## Freshness
+
+Computing the index takes well under a millisecond. How current a published value is
+depends on the sources and on when they are read, and the pipeline has three settings
+for that.
+
+- **Late second fetch.** A source can be fetched twice per tick: early, leaving room for
+  retries, and again a few seconds before the tick (`refresh_lead_seconds`). The snapshot
+  rule already takes the newest value that arrived in time, so no extra logic chooses
+  between them, and a slow late fetch falls back to the early one.
+- **Stream instead of poll.** A source with `mode: stream` is fed continuously. Bluesky's
+  public stream delivers every post (about 40 a second); posts naming an artist are
+  counted and written as ordinary observations every 30 seconds. A stalled stream is not
+  reported as fresh: its inputs age, and the usual carried and halted rules apply. After
+  a dropped connection it resumes from its last position and counts nothing twice.
+- **Indicative value.** With `indicative_interval_seconds` set, the live formula is also
+  published every minute as its own run and its own feed. The official tick keeps its
+  fixed schedule, so every consumer sees it at the same moment and it can be recomputed
+  exactly; the fast value is for the time in between.
+
+`index freshness` reports, for any database, how old each input was when a tick used it,
+how long collections took, and how often each source's value actually changed. The last
+of these shows whether reading a source more often would gain anything.
+
 ## What the tests prove
 
 | Claim | Test |
@@ -204,17 +309,20 @@ with whoever owns the formula.
 
 ## Known limits
 
-- **No live adapters.** The sources are synthetic. Live collection would need to settle
-  each platform's terms first: for example, YouTube's default quota allows 100 searches a
-  day, which covers three artists hourly but not ten.
+- **Free sources only.** Live collection uses stand-ins for two of the three baseline
+  inputs. The real ones need authenticated or paid access, and each platform's terms.
+  The live runs were short and low in volume.
 - **Corrections do not cascade.** Revising one tick of a smoothed formula does not recompute
   the later ticks that depended on it.
-- **An unexpected adapter error stops the loop.** Known failure types are handled per
-  source. An exception outside them is not caught, so it halts every source.
 - **Single process.** Job leases make a second worker safe in principle, but that is not
   tested.
-- **Real-time mode is untested.** The loop supports wall-clock time; every test runs on
-  simulated time.
+- **Real-time mode is lightly tested.** Tests drive it with a scripted clock, and it has
+  run for a few hours on real data, not for days.
+- **The stream keeps its 24-hour window in memory.** After a restart it is reloaded from
+  the search API, which can differ slightly from what the stream had counted.
+- **No anomaly detection.** Inputs are checked for shape and completeness only. Nothing
+  yet judges whether a value is plausible or produced by bots.
+- **The feed is a file.** A trading system would need it served over a push channel.
 - **Thresholds are starting values.** The carry-forward and halt ages in
   `config/sources.yaml` are reasoned defaults, not tuned on real data.
 
@@ -222,7 +330,9 @@ with whoever owns the formula.
 
 ```text
 config/              artists, sources (cadence, limits, age thresholds), demo fault plan
-formulas/            one YAML file per formula version
+config/live/         the live profile: real artist ids, free sources, stream variant
+formulas/            one YAML file per formula version (formulas/live/ for live data)
+docs/ARCHITECTURE.md the pipeline in detail, with diagrams
 attention_index/
   runtime.py         clock and event loop shared by live and simulated runs
   store.py           SQLite schema; append-only tables
@@ -231,5 +341,5 @@ attention_index/
   formulas.py registry.py runs.py metrics.py                              formulas, tracking
   engine.py publisher.py replay.py                                        publishing, replay
   app.py cli.py      wiring and the `index` command
-tests/               180 tests
+tests/               336 tests, none using the network
 ```
