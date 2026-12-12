@@ -7,6 +7,17 @@ from attention_index import registry, runs
 from attention_index.alerts import Alerts
 from attention_index.collector import build_collector
 from attention_index.config import Config
+from attention_index.coordination import (
+    COLLECTOR,
+    PUBLISHER,
+    PUBLISHER_LEASE,
+    Heartbeat,
+    Lease,
+    LeaseKeeper,
+    Timing,
+    timing_for,
+    watermark_reached,
+)
 from attention_index.destination import JsonlDestination, SqliteDestination
 from attention_index.engine import compute_tick
 from attention_index.faults import FaultPlan
@@ -255,13 +266,17 @@ class App:
         feed_dir: str | None = None,
         fault_plan: FaultPlan | None = None,
         shadow_ids: typing.Sequence[str] = (),
+        collect: bool = True,
     ):
         self._store = store
         self._config = config
         self._clock = clock
         self._alerts = alerts
         self._shadow_ids = tuple(shadow_ids)
-        self._collector = build_collector(store, config, clock, alerts, fault_plan)
+        # A publisher process has no collector: it only reads what collectors wrote.
+        self._collector = None
+        if collect:
+            self._collector = build_collector(store, config, clock, alerts, fault_plan)
         destinations = [SqliteDestination(store)]
         if feed_dir is not None:
             destinations.append(JsonlDestination(feed_dir))
@@ -359,6 +374,10 @@ class App:
     # Publishes one tick outside the regular schedule.
     def publish(self, tick_at: datetime.datetime):
         self._on_tick(tick_at)
+
+    def publish_indicative(self, tick_at: datetime.datetime):
+        if self._indicative is not None:
+            self._on_indicative(tick_at)
 
     def _on_tick(self, tick_at: datetime.datetime):
         live_id = live_formula_at(self._store, tick_at)
@@ -502,7 +521,17 @@ def create_bootstrap_jobs(
         for source in config.sources:
             if source.mode == 'stream':
                 continue
+            recent = to_iso(now - datetime.timedelta(seconds=source.cadence_seconds))
             for index, artist in enumerate(config.artists):
+                # Not if this source and artist already has a job within its last
+                # cadence: a restart, or a second collector, must not fetch it again.
+                existing = store.conn.execute(
+                    'SELECT 1 FROM jobs WHERE source = ? AND artist = ? '
+                    'AND scheduled_at > ? LIMIT 1',
+                    (source.source_id, artist.artist_id, recent),
+                ).fetchone()
+                if existing is not None:
+                    continue
                 scheduled_at = now + datetime.timedelta(seconds=index)
                 job_id = create_job(store, source, artist.artist_id, scheduled_at, now)
                 if job_id is not None:
@@ -555,6 +584,23 @@ class _PublishOnce(Process):
         self._runtime.stop()
 
 
+# Makes live_formula the live formula from the tick interval containing `start`, unless
+# some formula is already live then. The check and the insert are one transaction, so
+# processes starting together cannot both insert.
+def ensure_initial_promotion(
+    store: Store, config: Config, live_formula: str, start: datetime.datetime
+):
+    with store.transaction() as conn:
+        if live_formula_at(store, start) is not None:
+            return
+        effective_at = floor_to_interval(start, config.publish_interval_seconds)
+        conn.execute(
+            'INSERT INTO promotions (formula_id, effective_at, created_at, notes) '
+            'VALUES (?, ?, ?, ?)',
+            (live_formula, to_iso(effective_at), to_iso(start), 'initial live formula'),
+        )
+
+
 # Runs the pipeline on the real clock. The code path is the one simulate() uses; only the
 # clock differs. With once=True it collects every source once, publishes one tick and
 # returns.
@@ -576,19 +622,7 @@ def run_live(
     start = clock.now
     register_all(store, config, formula_dir, start)
 
-    if live_formula_at(store, start) is None:
-        effective_at = floor_to_interval(start, config.publish_interval_seconds)
-        with store.transaction() as conn:
-            conn.execute(
-                'INSERT INTO promotions (formula_id, effective_at, created_at, notes) '
-                'VALUES (?, ?, ?, ?)',
-                (
-                    live_formula,
-                    to_iso(effective_at),
-                    to_iso(start),
-                    'initial live formula',
-                ),
-            )
+    ensure_initial_promotion(store, config, live_formula, start)
 
     if once:
         end = start + _ONCE_LIMIT
@@ -611,3 +645,277 @@ def run_live(
     return SimulationSummary(
         start, clock.now, app.live_run_ids, app.shadow_run_ids, app.ticks_published, sent
     )
+
+
+# ---- Collection and publishing as separate processes ---------------------------------
+#
+# Each function below is the whole body of one operating-system process. The processes
+# share nothing but the database. See coordination.py for how they stay consistent.
+
+
+def _stream_lease_name(source_id: str) -> str:
+    return f'stream:{source_id}'
+
+
+# A collector: plans jobs, fetches, runs the streams it holds the lease for, and writes
+# observations. Any number may run against one database. source_ids limits it to some
+# sources, so a slow source can be given its own process.
+def run_collector(
+    store: Store,
+    config: Config,
+    clock: Clock,
+    alerts: Alerts,
+    name: str,
+    until: datetime.datetime | None = None,
+    fault_plan: FaultPlan | None = None,
+    source_ids: typing.Sequence[str] = (),
+    sleep_seconds: float = 0.2,
+):
+    if source_ids:
+        sources = []
+        for source in config.sources:
+            if source.source_id in source_ids:
+                sources.append(source)
+        config = config._replace(sources=tuple(sources))
+
+    runtime = Runtime(Mode.LIVE, clock, until, sleep_seconds)
+    clock.measure_time(clock.wall_time())
+    start = clock.now
+    timing = timing_for(clock, config.publish_grace_seconds)
+
+    heartbeat = Heartbeat(store, clock, name, COLLECTOR, timing)
+    heartbeat.start()
+    collector = build_collector(store, config, clock, alerts, fault_plan, name)
+    create_bootstrap_jobs(store, config, start)
+    collector.attach(runtime, start, streams_active=False)
+
+    # A stream may be read by one process only, or its posts would be written twice.
+    keepers = []
+    for stream in collector.streams:
+        lease = Lease(
+            store,
+            clock,
+            _stream_lease_name(stream.source_id),
+            name,
+            timing.lease_ttl_seconds,
+        )
+        keeper = LeaseKeeper(
+            lease, clock, timing.lease_renew_seconds, stream.activate, stream.deactivate
+        )
+        keepers.append(keeper)
+        runtime.register_process(keeper)
+    # Last, so the watermark is written after this turn's work.
+    runtime.register_process(heartbeat)
+
+    runtime.stop_on_signals()
+    _logger.info('collector %s started at %s', name, to_iso(start))
+    runtime.run()
+
+    collector.stop_streams()
+    for keeper in keepers:
+        keeper.stop()
+    heartbeat.stop()
+    _logger.info('collector %s stopped at %s', name, to_iso(clock.now))
+
+
+# The most official ticks a publisher will compute after the fact when it starts.
+_MAX_CATCH_UP_TICKS = 96
+
+
+def _last_official_tick(store: Store) -> datetime.datetime | None:
+    row = store.conn.execute(
+        'SELECT MAX(v.tick_at) FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+        'WHERE r.mode = ?',
+        (RunMode.LIVE.value,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    return from_iso(row[0])
+
+
+def _first_tick_at_or_after(at: datetime.datetime, interval: int) -> datetime.datetime:
+    far = at + datetime.timedelta(seconds=interval)
+    return tick_times(at, far, interval)[0]
+
+
+# The publishing side of a publisher process. It publishes only while it holds the
+# publisher lease; a second publisher process waits as a standby.
+#
+# Before each tick it waits for the collectors' watermarks (coordination.py), so the
+# snapshot at the tick time is complete. If a live collector stays silent it waits at
+# most the grace period.
+class PublishLoop(Process):
+    def __init__(
+        self,
+        store: Store,
+        config: Config,
+        clock: Clock,
+        alerts: Alerts,
+        name: str,
+        timing: Timing,
+        feed_dir: str | None = None,
+        shadow_ids: typing.Sequence[str] = (),
+    ):
+        self._store = store
+        self._config = config
+        self._clock = clock
+        self._alerts = alerts
+        self._name = name
+        self._timing = timing
+        self._feed_dir = feed_dir
+        self._shadow_ids = tuple(shadow_ids)
+        self._lease = Lease(store, clock, PUBLISHER_LEASE, name, timing.lease_ttl_seconds)
+        self._next_lease_try = None
+        self._app = None
+        self._next_official = None
+        self._next_indicative = None
+        self._ticks_published = 0
+        self._waited_for = None
+
+    @property
+    def is_leader(self) -> bool:
+        return self._app is not None
+
+    @property
+    def ticks_published(self) -> int:
+        return self._ticks_published
+
+    def stop(self):
+        if self._app is not None:
+            self._app = None
+            self._lease.release()
+
+    def _become_leader(self, now: datetime.datetime):
+        # Built only now: the feed files are read here to find where the previous
+        # publisher stopped, and values it stored but did not send are sent.
+        self._app = App(
+            self._store,
+            self._config,
+            self._clock,
+            self._alerts,
+            self._feed_dir,
+            None,
+            self._shadow_ids,
+            collect=False,
+        )
+        interval = self._config.publish_interval_seconds
+        step = datetime.timedelta(seconds=interval)
+        upcoming = _first_tick_at_or_after(now, interval)
+        last = _last_official_tick(self._store)
+        if last is None:
+            self._next_official = upcoming
+        else:
+            # Ticks missed while no publisher ran are computed now. Each uses only what
+            # was available before its own tick time, so it is the value that would
+            # have been published then; published_at shows it went out late.
+            self._next_official = last + step
+            oldest = upcoming - _MAX_CATCH_UP_TICKS * step
+            if self._next_official < oldest:
+                self._alerts.send(
+                    f'publisher {self._name}: ticks from {to_iso(self._next_official)} '
+                    f'to {to_iso(oldest - step)} were missed and are not computed'
+                )
+                self._next_official = oldest
+            elif self._next_official < upcoming:
+                _logger.warning(
+                    'catching up official ticks from %s', to_iso(self._next_official)
+                )
+        fast = self._config.indicative_interval_seconds
+        self._next_indicative = None
+        if fast is not None:
+            self._next_indicative = _first_tick_at_or_after(now, fast)
+        _logger.info('publisher %s is the active publisher', self._name)
+
+    def _renew(self, now: datetime.datetime):
+        if self._next_lease_try is not None and now < self._next_lease_try:
+            return
+        self._next_lease_try = now + datetime.timedelta(
+            seconds=self._timing.lease_renew_seconds
+        )
+        held = self._lease.acquire()
+        if held and self._app is None:
+            self._become_leader(now)
+        if not held and self._app is not None:
+            _logger.warning('publisher %s lost the lease, standing by', self._name)
+            self._app = None
+
+    # The earliest due tick, official before indicative at equal times.
+    def _due(self, now: datetime.datetime):
+        due = None
+        if self._next_official <= now:
+            due = (self._next_official, True)
+        fast = self._next_indicative
+        if fast is not None and fast <= now and (due is None or fast < due[0]):
+            due = (fast, False)
+        return due
+
+    def _complete(self, tick_at: datetime.datetime, now: datetime.datetime) -> bool:
+        if watermark_reached(self._store, tick_at, now, self._timing):
+            return True
+        grace = datetime.timedelta(seconds=self._timing.grace_seconds)
+        if now < tick_at + grace:
+            return False
+        if self._waited_for != tick_at:
+            self._waited_for = tick_at
+            _logger.warning(
+                'publishing %s without a collector watermark after the grace period',
+                to_iso(tick_at),
+            )
+        return True
+
+    def cycle(self) -> bool:
+        now = self._clock.now
+        self._renew(now)
+        if self._app is None:
+            return False
+        progressed = False
+        while True:
+            due = self._due(now)
+            if due is None or not self._complete(due[0], now):
+                break
+            tick_at, official = due
+            if official:
+                self._app.publish(tick_at)
+                self._ticks_published = self._app.ticks_published
+                self._next_official = tick_at + datetime.timedelta(
+                    seconds=self._config.publish_interval_seconds
+                )
+            else:
+                self._app.publish_indicative(tick_at)
+                self._next_indicative = tick_at + datetime.timedelta(
+                    seconds=self._config.indicative_interval_seconds
+                )
+            progressed = True
+        return progressed
+
+
+# A publisher: computes ticks from what collectors wrote and sends them to the feeds.
+def run_publisher(
+    store: Store,
+    config: Config,
+    clock: Clock,
+    alerts: Alerts,
+    name: str,
+    until: datetime.datetime | None = None,
+    feed_dir: str | None = None,
+    shadow_ids: typing.Sequence[str] = (),
+    sleep_seconds: float = 0.1,
+) -> int:
+    runtime = Runtime(Mode.LIVE, clock, until, sleep_seconds)
+    clock.measure_time(clock.wall_time())
+    timing = timing_for(clock, config.publish_grace_seconds)
+
+    heartbeat = Heartbeat(store, clock, name, PUBLISHER, timing)
+    heartbeat.start()
+    loop = PublishLoop(store, config, clock, alerts, name, timing, feed_dir, shadow_ids)
+    runtime.register_process(loop)
+    runtime.register_process(heartbeat)
+
+    runtime.stop_on_signals()
+    _logger.info('publisher %s started at %s', name, to_iso(clock.now))
+    runtime.run()
+
+    loop.stop()
+    heartbeat.stop()
+    _logger.info('publisher %s stopped at %s', name, to_iso(clock.now))
+    return loop.ticks_published

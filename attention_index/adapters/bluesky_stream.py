@@ -259,6 +259,7 @@ class BlueskyStream:
             options.get('emit_lead_seconds', _DEFAULT_EMIT_LEAD_SECONDS)
         )
         self._stall_seconds = int(options.get('stall_seconds', _DEFAULT_STALL_SECONDS))
+        self._owns_reader = reader is None
         if reader is None:
             reader = StreamReader(self._url, artist_phrases(artists))
         if seeder is None:
@@ -272,13 +273,46 @@ class BlueskyStream:
         for artist in artists:
             self._windows[artist.artist_id] = {}
         self._stalled = False
+        self._active = True
 
     @property
     def reader(self):
         return self._reader
 
-    def attach(self, runtime: Runtime, start_time: datetime.datetime):
+    @property
+    def source_id(self) -> str:
+        return self._source.source_id
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    # Start reading and writing. Called at attach, or when this process wins the
+    # stream's lease.
+    def activate(self):
+        self._active = True
         self._reader.start()
+
+    # Stop, and forget what was counted: when this process is activated again another
+    # one has been counting in between, so the window is loaded afresh.
+    def deactivate(self):
+        self._active = False
+        self._reader.stop()
+        if self._owns_reader:
+            self._reader = StreamReader(self._url, artist_phrases(self._artists))
+        for artist in self._artists:
+            self._windows[artist.artist_id] = {}
+        self._seeded_at = {}
+        self._seed_truncated = {}
+        self._stalled = False
+
+    def attach(
+        self, runtime: Runtime, start_time: datetime.datetime, active: bool = True
+    ):
+        if active:
+            self.activate()
+        else:
+            self._active = False
         first = first_time_at_or_after(self._emit_seconds, -self._emit_lead, start_time)
         runtime.scheduler.schedule_interval(
             self._emit, first, datetime.timedelta(seconds=self._emit_seconds)
@@ -338,6 +372,8 @@ class BlueskyStream:
         self._stalled = stalled
 
     def _emit(self, scheduled_time: datetime.datetime):
+        if not self._active:
+            return
         now = self._clock.now
         posts, position = self._reader.drain()
         # Load the earlier 24 hours first, so a post already known from there is not
@@ -412,6 +448,7 @@ class BlueskyStream:
             status, metrics, request, payload, datetime.timedelta(0), detail, window_end
         )
         with self._store.transaction():
+            available_at = self._clock.stamp()
             raw_id = self._store.insert_raw_response(
                 None, self._source.source_id, artist, 1, now, request, payload
             )
@@ -423,7 +460,7 @@ class BlueskyStream:
                 artist,
                 scheduled_time,
                 window_end,
-                now,
+                available_at,
                 result,
                 False,
                 [],

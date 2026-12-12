@@ -2,6 +2,7 @@ import datetime
 import enum
 import heapq
 import logging
+import signal
 import time
 import typing
 
@@ -20,18 +21,70 @@ class Clock:
         if start is None:
             start = datetime.datetime(1970, 1, 1, tzinfo=UTC)
         self._now = start
+        self._live = False
 
     @property
     def now(self) -> datetime.datetime:
+        return self._now
+
+    # True while a LIVE runtime drives this clock.
+    @property
+    def is_live(self) -> bool:
+        return self._live
+
+    def set_live(self, live: bool):
+        self._live = live
+
+    # Clock seconds per real second.
+    @property
+    def speed(self) -> float:
+        return 1.0
+
+    # The time to write on a row that is being committed. In a live run this is a fresh
+    # reading, so a slow fetch cannot make a row claim it was available earlier than it
+    # was. Call it inside the write transaction: the database's write lock then orders
+    # the stamps of all processes. In a simulated run it is simply the current time.
+    def stamp(self) -> datetime.datetime:
+        if self._live:
+            self.measure_time(self.wall_time())
         return self._now
 
     def measure_time(self, new_time: datetime.datetime):
         # never go backwards
         self._now = max(self._now, new_time)
 
-    # The only place in the codebase that reads the wall clock.
+    # The only place in the codebase that reads the system clock.
+    def system_time(self) -> datetime.datetime:
+        return datetime.datetime.now(tz=UTC)
+
     def wall_time(self) -> datetime.datetime:
-        return datetime.datetime.now(tz=UTC).replace(microsecond=0)
+        return self.system_time().replace(microsecond=0)
+
+
+# Real time, sped up. clock_origin is the clock time at the real moment real_origin, and
+# the clock then runs `speed` times faster than real time. Processes built from the same
+# three values read the same time, so several of them can run a simulated day in
+# minutes while still being separate, concurrent processes.
+class ScaledClock(Clock):
+    def __init__(
+        self,
+        real_origin: datetime.datetime,
+        clock_origin: datetime.datetime,
+        speed: float,
+    ):
+        super().__init__(clock_origin)
+        self._real_origin = real_origin
+        self._clock_origin = clock_origin
+        self._speed = speed
+
+    @property
+    def speed(self) -> float:
+        return self._speed
+
+    def wall_time(self) -> datetime.datetime:
+        elapsed = (self.system_time() - self._real_origin).total_seconds()
+        scaled = self._clock_origin + datetime.timedelta(seconds=elapsed * self._speed)
+        return scaled.replace(microsecond=0)
 
 
 class Process:
@@ -106,6 +159,7 @@ class Runtime:
     ):
         self._mode = mode
         self._clock = clock
+        clock.set_live(mode == Mode.LIVE)
         if end_time is None:
             end_time = datetime.datetime.max.replace(tzinfo=UTC)
         self._end_time = end_time
@@ -132,6 +186,15 @@ class Runtime:
 
     def stop(self):
         self._running = False
+
+    # Makes a termination request end the loop after the current turn, so the process
+    # can release what it holds. Only the main thread may install signal handlers.
+    def stop_on_signals(self):
+        def handler(signum, frame):
+            _logger.info('signal %s received, stopping', signum)
+            self.stop()
+
+        signal.signal(signal.SIGTERM, handler)
 
     def _earliest_wake(self) -> datetime.datetime | None:
         earliest = None

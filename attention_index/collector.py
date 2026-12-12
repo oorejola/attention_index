@@ -64,11 +64,18 @@ class Collector:
         return self._planner
 
     # Schedules job creation from start_time on and registers the worker.
-    def attach(self, runtime: Runtime, start_time: datetime.datetime):
+    # With streams_active=False the streams are attached but idle, for a process that
+    # must first win the stream's lease.
+    def attach(
+        self,
+        runtime: Runtime,
+        start_time: datetime.datetime,
+        streams_active: bool = True,
+    ):
         self._planner.attach(runtime, start_time)
         runtime.register_process(self._worker)
         for stream in self._streams:
-            stream.attach(runtime, start_time)
+            stream.attach(runtime, start_time, streams_active)
 
     def gate(self, source_id: str) -> CallGate:
         return self._gates[source_id]
@@ -94,6 +101,7 @@ def build_collector(
     clock: Clock,
     alerts: Alerts,
     fault_plan: FaultPlan | None = None,
+    owner: str = 'worker',
 ) -> Collector:
     states = SourceStates(store)
     adapters = {}
@@ -112,7 +120,7 @@ def build_collector(
             adapter = fault_plan.wrap(source, adapter)
         adapters[source.source_id] = adapter
     planner = JobPlanner(store, config, clock)
-    worker = Worker(store, config, clock, alerts, adapters, gates, states)
+    worker = Worker(store, config, clock, alerts, adapters, gates, states, owner)
     return Collector(config, clock, planner, worker, states, gates, tuple(streams))
 
 

@@ -1,4 +1,5 @@
 import datetime
+import sqlite3
 
 from attention_index.alerts import Alerts
 from attention_index.config import Config
@@ -136,7 +137,19 @@ class Publisher:
             self._clock.now,
         )
         # The commit point. Everything after this line can be redone from the database.
-        written = self._database.write(tick)
+        try:
+            written = self._database.write(tick)
+        except sqlite3.IntegrityError:
+            # Another publisher stored this tick between the check above and the write.
+            # The database allows one value per run, artist and tick; theirs stands.
+            stored = self._store.conn.execute(
+                'SELECT value_id FROM index_values '
+                'WHERE run_id = ? AND artist = ? AND tick_at = ? AND revision = 0',
+                (run_id, artist, to_iso(tick_at)),
+            ).fetchone()
+            if stored is None:
+                raise
+            return read_tick(self._store, stored[0])
         if live:
             self._alert_on_change(written)
         # Return the stored form, so a repeated call returns an identical tick.

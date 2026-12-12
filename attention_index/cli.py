@@ -10,6 +10,7 @@ from attention_index.adapters.base import load_adapter
 from attention_index.alerts import LogAlerts
 from attention_index.collector import backfill
 from attention_index.config import load_config
+from attention_index.coordination import StoreAlerts, open_clock, save_clock
 from attention_index.faults import load_fault_plan
 from attention_index.freshness import format_freshness, freshness
 from attention_index.interfaces import SourceError
@@ -18,8 +19,10 @@ from attention_index.models import USABLE_STATUSES
 from attention_index.ratelimit import OpenGate
 from attention_index.replay import explain
 from attention_index.runtime import Clock
+from attention_index.status import format_status
 from attention_index.store import Store
-from attention_index.util.logging import initialize_logging
+from attention_index.supervisor import ChildSpec, Supervisor
+from attention_index.util.logging import initialize_logging, label_logging
 from attention_index.util.timeutil import from_iso, to_iso
 
 _DEFAULT_START = '2026-12-01T00:00:00Z'
@@ -31,6 +34,7 @@ _PROFILES = {
         'config': 'config',
         'sources': 'sources.yaml',
         'formulas': 'formulas',
+        'formula': 'prompt_v1',
         'db': 'out/index.db',
         'feed': 'published',
     },
@@ -38,6 +42,7 @@ _PROFILES = {
         'config': 'config/live',
         'sources': 'sources.yaml',
         'formulas': 'formulas/live',
+        'formula': 'live_v1',
         'db': 'out/live.db',
         'feed': 'published_live',
     },
@@ -46,6 +51,7 @@ _PROFILES = {
         'config': 'config/live',
         'sources': 'sources_stream.yaml',
         'formulas': 'formulas/live',
+        'formula': 'live_v1',
         'db': 'out/live_stream.db',
         'feed': 'published_stream',
     },
@@ -113,6 +119,38 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     commands.add_parser('runs', help='List runs, formulas and promotions')
 
+    up = commands.add_parser(
+        'up', help='Run collectors and a publisher as separate processes'
+    )
+    up.add_argument('--hours', type=float, default=1.0, help='Clock hours to run')
+    up.add_argument('--collectors', type=int, default=1)
+    up.add_argument(
+        '--speed', type=float, default=1.0, help='Clock seconds per real second'
+    )
+    up.add_argument('--start', help='Clock time to start at (accelerated runs only)')
+    up.add_argument('--formula', help='Initial live formula')
+    up.add_argument('--shadow', action='append', default=[], help='Shadow formula id')
+    up.add_argument('--faults', help='Fault plan YAML')
+    up.add_argument('--feed', help='Feed output directory')
+    up.add_argument('--fresh', action='store_true', help='Delete the database and feed')
+
+    collect = commands.add_parser('collect', help='Run one collector process')
+    collect.add_argument('--name', default='collector-1')
+    collect.add_argument('--source', action='append', default=[], help='Only these')
+    collect.add_argument('--until', help='Clock time to stop at')
+    collect.add_argument('--faults', help='Fault plan YAML')
+
+    publish = commands.add_parser('publish', help='Run one publisher process')
+    publish.add_argument('--name', default='publisher-1')
+    publish.add_argument('--until', help='Clock time to stop at')
+    publish.add_argument('--formula', help='Initial live formula')
+    publish.add_argument(
+        '--shadow', action='append', default=[], help='Shadow formula id'
+    )
+    publish.add_argument('--feed', help='Feed output directory')
+
+    commands.add_parser('status', help='Show processes, leases, jobs and latest ticks')
+
     fresh = commands.add_parser(
         'freshness', help='Report how old inputs are at each tick'
     )
@@ -129,7 +167,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     live.add_argument(
         '--once', action='store_true', help='Collect once, publish one tick'
     )
-    live.add_argument('--formula', default='live_v1', help='Initial live formula')
+    live.add_argument('--formula', help='Initial live formula')
     live.add_argument('--feed', help='Feed output directory')
 
     fill = commands.add_parser('backfill', help='Write past observations (estimated)')
@@ -381,6 +419,172 @@ def _backfill(args, config) -> int:
     return 0
 
 
+def _until(args) -> datetime.datetime | None:
+    if args.until is None:
+        return None
+    return from_iso(args.until)
+
+
+def _collect(args, config) -> int:
+    label_logging(args.name)
+    store = _open_store(args.db)
+    clock = open_clock(store)
+    fault_plan = None
+    if args.faults:
+        fault_plan = load_fault_plan(args.faults)
+    app.run_collector(
+        store,
+        config,
+        clock,
+        StoreAlerts(store, clock, args.name),
+        args.name,
+        until=_until(args),
+        fault_plan=fault_plan,
+        source_ids=args.source,
+        sleep_seconds=_loop_sleep(clock, 0.2),
+    )
+    store.close()
+    return 0
+
+
+def _publish(args, config) -> int:
+    label_logging(args.name)
+    store = _open_store(args.db)
+    clock = open_clock(store)
+    start = clock.wall_time()
+    app.register_all(store, config, args.formulas, start)
+    app.ensure_initial_promotion(store, config, _formula(args), start)
+    app.run_publisher(
+        store,
+        config,
+        clock,
+        StoreAlerts(store, clock, args.name),
+        args.name,
+        until=_until(args),
+        feed_dir=args.feed,
+        shadow_ids=args.shadow,
+        sleep_seconds=_loop_sleep(clock, 0.1),
+    )
+    store.close()
+    return 0
+
+
+def _formula(args) -> str:
+    if args.formula is not None:
+        return args.formula
+    return _PROFILES[args.profile]['formula']
+
+
+# An accelerated clock needs a shorter pause between loop turns, or a whole tick
+# interval of clock time could pass inside one pause.
+def _loop_sleep(clock: Clock, seconds: float) -> float:
+    return max(0.002, seconds / clock.speed)
+
+
+def _child_command(args, command: str, name: str, until: str) -> list[str]:
+    return [
+        sys.executable,
+        '-m',
+        'attention_index.cli',
+        '--profile',
+        args.profile,
+        '--db',
+        args.db,
+        '--config',
+        args.config,
+        '--sources',
+        args.sources,
+        '--formulas',
+        args.formulas,
+        command,
+        '--name',
+        name,
+        '--until',
+        until,
+    ]
+
+
+def _up(args, config) -> int:
+    if args.fresh:
+        for suffix in ('', '-wal', '-shm', '-journal'):
+            _remove_if_exists(args.db + suffix)
+        for name in ('ticks.jsonl', 'latest.json'):
+            _remove_if_exists(posixpath.join(args.feed, name))
+            _remove_if_exists(posixpath.join(args.feed, 'indicative', name))
+    store = _open_store(args.db)
+
+    # Everything shared is set up here, once, before any process starts: the clock all
+    # of them will read, the formulas, and which formula is live.
+    real_origin = Clock().system_time()
+    clock_origin = real_origin.replace(microsecond=0)
+    if args.speed != 1.0:
+        clock_origin = from_iso(_DEFAULT_START)
+        if args.start is not None:
+            clock_origin = from_iso(args.start)
+    save_clock(store, args.speed, real_origin, clock_origin)
+    clock = open_clock(store)
+    start = clock.wall_time()
+    end = start + datetime.timedelta(hours=args.hours)
+    app.register_all(store, config, args.formulas, start)
+    app.ensure_initial_promotion(store, config, _formula(args), start)
+    store.close()
+
+    until = to_iso(end)
+    specs = []
+    for number in range(1, args.collectors + 1):
+        name = f'collector-{number}'
+        command = _child_command(args, 'collect', name, until)
+        if args.faults:
+            command.extend(['--faults', args.faults])
+        specs.append(ChildSpec(name, tuple(command)))
+    command = _child_command(args, 'publish', 'publisher-1', until)
+    command.extend(['--feed', args.feed, '--formula', _formula(args)])
+    for shadow in args.shadow:
+        command.extend(['--shadow', shadow])
+    specs.append(ChildSpec('publisher-1', tuple(command)))
+
+    supervisor = Supervisor(specs)
+    code = supervisor.run()
+
+    store = _open_store(args.db)
+    print(f'ran {to_iso(start)} to {until} with {args.collectors} collector(s)')
+    for report in supervisor.reports():
+        print(f'  {report.name:<14} restarts: {report.restarts}')
+    _print_live_summary(store)
+    store.close()
+    return code
+
+
+def _status(args, config) -> int:
+    store = _open_store(args.db)
+    print(format_status(store, open_clock(store)))
+    store.close()
+    return 0
+
+
+def _print_live_summary(store: Store):
+    counts = store.conn.execute(
+        'SELECT v.status, COUNT(*) FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+        "WHERE r.mode = 'LIVE' GROUP BY v.status ORDER BY v.status"
+    ).fetchall()
+    jobs = store.conn.execute(
+        'SELECT status, COUNT(*) FROM jobs GROUP BY status ORDER BY status'
+    ).fetchall()
+    print(f'jobs by status: {dict(jobs)}')
+    print(f'live ticks by status (all time): {dict(counts)}')
+    rows = store.conn.execute(
+        'SELECT v.artist, v.tick_at, v.value, v.status, v.flags_json FROM index_values v '
+        "JOIN runs r ON r.run_id = v.run_id WHERE r.mode = 'LIVE' AND v.tick_at = "
+        '(SELECT MAX(v2.tick_at) FROM index_values v2 JOIN runs r2 ON r2.run_id = v2.run_id '
+        "WHERE r2.mode = 'LIVE') ORDER BY v.artist"
+    ).fetchall()
+    for artist, tick_at, value, status, flags in rows:
+        shown = 'no value'
+        if value is not None:
+            shown = f'{value:.2f}'
+        print(f'  {artist:<15} {tick_at}  {shown:>9}  {status}  {flags}')
+
+
 def _freshness(args, config) -> int:
     store = _open_store(args.db)
     print(format_freshness(freshness(store, args.run)))
@@ -434,34 +638,15 @@ def _live(args, config) -> int:
         store,
         config,
         args.hours,
-        args.formula,
+        _formula(args),
         alerts,
         args.formulas,
         feed_dir=args.feed,
         once=args.once,
     )
-    counts = store.conn.execute(
-        'SELECT v.status, COUNT(*) FROM index_values v JOIN runs r ON r.run_id = v.run_id '
-        "WHERE r.mode = 'LIVE' GROUP BY v.status ORDER BY v.status"
-    ).fetchall()
-    jobs = store.conn.execute(
-        'SELECT status, COUNT(*) FROM jobs GROUP BY status ORDER BY status'
-    ).fetchall()
     print(f'live run {to_iso(summary.start)} to {to_iso(summary.end)} (real data)')
-    print(f'jobs by status: {dict(jobs)}')
-    print(f'live ticks by status (all time): {dict(counts)}')
     print(f'alerts raised: {len(summary.alerts)}')
-    rows = store.conn.execute(
-        'SELECT v.artist, v.tick_at, v.value, v.status, v.flags_json FROM index_values v '
-        "JOIN runs r ON r.run_id = v.run_id WHERE r.mode = 'LIVE' AND v.tick_at = "
-        '(SELECT MAX(v2.tick_at) FROM index_values v2 JOIN runs r2 ON r2.run_id = v2.run_id '
-        "WHERE r2.mode = 'LIVE') ORDER BY v.artist"
-    ).fetchall()
-    for artist, tick_at, value, status, flags in rows:
-        shown = 'no value'
-        if value is not None:
-            shown = f'{value:.2f}'
-        print(f'  {artist:<15} {tick_at}  {shown:>9}  {status}  {flags}')
+    _print_live_summary(store)
     store.close()
     return 0
 
@@ -479,6 +664,10 @@ _COMMANDS = {
     'backfill': _backfill,
     'probe': _probe,
     'freshness': _freshness,
+    'up': _up,
+    'collect': _collect,
+    'publish': _publish,
+    'status': _status,
     'live': _live,
 }
 

@@ -63,6 +63,10 @@ class Config(typing.NamedTuple):
     sources: tuple[SourceConfig, ...]
     # Optional fast value between official ticks, in seconds. None switches it off.
     indicative_interval_seconds: int | None = None
+    # When collection and publishing are separate processes: how long, in real seconds,
+    # the publisher waits after a tick time for a collector that is alive but has not
+    # yet confirmed it has written everything before that time.
+    publish_grace_seconds: float = 2.0
 
     def source(self, source_id: str) -> SourceConfig:
         for source in self.sources:
@@ -164,6 +168,7 @@ def load_config(config_dir: str, sources_file: str = 'sources.yaml') -> Config:
         tuple(artists),
         tuple(sources),
         sources_raw.get('indicative_interval_seconds'),
+        float(sources_raw.get('publish_grace_seconds', 2.0)),
     )
     # Fails early if two sources declare the same metric name.
     config.metric_sources()

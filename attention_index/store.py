@@ -8,6 +8,42 @@ from attention_index.util.jsonutil import canonical_json, sha256_hex
 from attention_index.util.timeutil import from_iso, to_iso
 
 # Every timestamp column holds a fixed-width UTC ISO string (see util/timeutil.py).
+_BUSY_TIMEOUT_MS = 10000
+
+# Tables used only to coordinate processes. See coordination.py.
+_COORDINATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS processes (
+    name          TEXT PRIMARY KEY,
+    role          TEXT    NOT NULL,
+    pid           INTEGER NOT NULL,
+    started_at    TEXT    NOT NULL,
+    -- NULL once the process has stopped cleanly.
+    heartbeat_at  TEXT,
+    -- A collector commits no observation with available_at earlier than this.
+    watermark     TEXT,
+    detail        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS leases (
+    name         TEXT PRIMARY KEY,
+    holder       TEXT NOT NULL,
+    acquired_at  TEXT NOT NULL,
+    expires_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id  INTEGER PRIMARY KEY,
+    at        TEXT NOT NULL,
+    process   TEXT NOT NULL,
+    text      TEXT NOT NULL
+);
+"""
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     job_id        INTEGER PRIMARY KEY,
@@ -19,6 +55,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempts      INTEGER NOT NULL DEFAULT 0,
     run_after     TEXT    NOT NULL,
     lease_until   TEXT,
+    lease_owner   TEXT,
     last_error    TEXT,
     created_at    TEXT    NOT NULL,
     finished_at   TEXT,
@@ -200,12 +237,29 @@ class Store:
         self._path = path
         # Autocommit mode: transactions are opened explicitly by transaction().
         self._conn = sqlite3.connect(path, isolation_level=None)
+        # Several processes share the file. A writer that finds it locked waits for the
+        # other writer instead of failing.
+        self._conn.execute(f'PRAGMA busy_timeout = {_BUSY_TIMEOUT_MS}')
         self._conn.execute('PRAGMA foreign_keys = ON')
         if path != ':memory:':
             self._conn.execute('PRAGMA journal_mode = WAL')
         self._conn.executescript(_SCHEMA)
+        self._conn.executescript(_COORDINATION_SCHEMA)
         self._conn.executescript(_append_only_triggers())
+        self._add_missing_columns()
         self._depth = 0
+
+    # Databases made before a column existed get it added. Two processes may try at
+    # once; the loser's attempt fails harmlessly because the column is already there.
+    def _add_missing_columns(self):
+        columns = []
+        for row in self._conn.execute('PRAGMA table_info(jobs)').fetchall():
+            columns.append(row[1])
+        if 'lease_owner' not in columns:
+            try:
+                self._conn.execute('ALTER TABLE jobs ADD COLUMN lease_owner TEXT')
+            except sqlite3.OperationalError:
+                return
 
     @property
     def conn(self) -> sqlite3.Connection:

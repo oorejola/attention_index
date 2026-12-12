@@ -118,6 +118,11 @@ def write_failed_observations(
         )
 
 
+# Another worker changed the job first. Not an error: the job is simply not ours.
+class JobTaken(RuntimeError):
+    pass
+
+
 class Worker(Process):
     def __init__(
         self,
@@ -128,7 +133,9 @@ class Worker(Process):
         adapters: dict[str, SourceAdapter],
         gates: dict[str, CallGate],
         states: SourceStates,
+        owner: str = 'worker',
     ):
+        self._owner = owner
         self._store = store
         self._config = config
         self._clock = clock
@@ -169,7 +176,7 @@ class Worker(Process):
             values + (job.job_id, expected.value),
         )
         if cursor.rowcount != 1:
-            raise RuntimeError(f'job {job.job_id} is no longer {expected.value}')
+            raise JobTaken(f'job {job.job_id} is no longer {expected.value}')
 
     def _reschedule(
         self,
@@ -239,8 +246,14 @@ class Worker(Process):
         now = self._clock.now
         progressed = False
         for job in self._open_jobs():
-            if self._handle(job, now):
-                progressed = True
+            try:
+                if self._handle(job, now):
+                    progressed = True
+            except JobTaken as error:
+                # With several workers the list read above can be out of date. Every
+                # write to a job names the status it expects, so the slower worker's
+                # write, and everything in its transaction, is undone.
+                _logger.info('%s; another worker has it', error)
         return progressed
 
     def next_wake(self) -> datetime.datetime | None:
@@ -316,8 +329,8 @@ class Worker(Process):
         self._update_job(
             job,
             JobStatus.PENDING,
-            'status = ?, attempts = ?, lease_until = ?',
-            (JobStatus.LEASED.value, attempt, to_iso(lease_until)),
+            'status = ?, attempts = ?, lease_until = ?, lease_owner = ?',
+            (JobStatus.LEASED.value, attempt, to_iso(lease_until), self._owner),
         )
         adapter = self._adapters[job.source]
         gate = self._gates[job.source]
@@ -332,6 +345,8 @@ class Worker(Process):
             if first_zeros:
                 fetched.append(adapter.fetch(job.artist, now, gate))
             self._complete(job, source, attempt, now, fetched, first_zeros)
+        except JobTaken:
+            raise
         except WorkerCrash as error:
             # Simulates the process dying: nothing is written and the job stays LEASED
             # until the lease runs out.
@@ -391,6 +406,11 @@ class Worker(Process):
         if result.window_end is not None:
             window_end = result.window_end
         with self._store.transaction():
+            # In a simulated run the fetch takes the latency the adapter models. In a
+            # live run the row is available when it is committed, which is now.
+            available_at = now + latency
+            if self._clock.is_live:
+                available_at = self._clock.stamp()
             raw_ids = self._store_raw(job, attempt, now, fetched)
             notes = []
             if len(fetched) > 1:
@@ -428,7 +448,7 @@ class Worker(Process):
                 job.artist,
                 job.scheduled_at,
                 window_end,
-                now + latency,
+                available_at,
                 result,
                 False,
                 notes,
