@@ -41,7 +41,7 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.12 is installed automaticall
 
 ```bash
 uv sync
-uv run pytest                                   # 336 tests, about 20 seconds
+uv run pytest                                   # 352 tests, about 75 seconds
 
 # Seven simulated days, three artists, with injected failures. About 25 seconds.
 uv run index run --fresh --days 7 --faults config/faults_demo.yaml \
@@ -51,6 +51,12 @@ uv run index replay                             # recompute every published valu
 uv run index explain charli_xcx 2026-12-02T10:15:00Z   # trace one value to its inputs
 uv run index runs                               # formulas, promotions and runs
 uv run python3 -m scripts.make_charts           # regenerate the two charts above
+
+# The same pipeline as separate processes: two collectors and a publisher, on a clock
+# running 600 times faster than real time. Six simulated hours in about 40 seconds.
+uv run index up --fresh --speed 600 --hours 6 --collectors 2
+uv run index status                             # processes, leases, jobs, latest ticks
+uv run python3 -m scripts.chaos_demo            # kill processes mid-run, check nothing is lost
 ```
 
 `index replay` recomputes all 6,048 values from stored inputs and reports zero mismatches.
@@ -185,6 +191,67 @@ Comparison of the two formulas in the chart above, for the same artist and data:
 Smoothing cuts noise by a factor of six and makes the index several times slower. The
 tooling exists so that trade-off is measured, not argued.
 
+## Running as separate processes
+
+The simulation above runs everything on one event loop, which is what makes it exactly
+repeatable. For real operation collection and publishing are separate processes that
+share only the database, so a slow fetch cannot delay a tick and one crash does not stop
+everything.
+
+```mermaid
+flowchart TD
+    UP["index up<br/>supervisor: starts, restarts, stops"]
+    UP --> C1["index collect<br/>collector-1"]
+    UP --> C2["index collect<br/>collector-2"]
+    UP --> PB["index publish<br/>publisher-1"]
+    C1 -- "observations, heartbeat + watermark" --> DB[("database")]
+    C2 -- "observations, heartbeat + watermark" --> DB
+    DB -- "observations, watermarks" --> PB
+    PB -- "index values" --> DB
+    PB --> FEED["feeds"]
+    ST["index status"] -. "reads" .-> DB
+```
+
+Splitting one process into several creates four problems. Each has one mechanism.
+
+| Problem | Mechanism |
+|---|---|
+| The publisher reads at tick time T a moment before a collector commits a row stamped just before T. The published value would then differ from a later replay. | **Watermark.** Rows are stamped as available at the moment they are committed. Each collector keeps stating "I will write nothing more before W". The publisher computes tick T once every live collector is past T, or after a two-second grace period for one that is alive but busy. |
+| Two collectors want the same job, the same rate-limit budget, or the same stream. | **Guarded claims and leases.** A job is claimed by an update that names the status it expects; the loser skips it. The rate-limit and quota counters are rows in the shared database. A named, expiring lease lets exactly one collector read the stream. |
+| Two publishers. | **Leader lease.** Only the holder of the publisher lease publishes; another stands by and takes over when the lease lapses. The database also refuses a second value for the same tick. |
+| A process was down. | **Catch-up from the record.** A restarted publisher computes the ticks it missed, each from what was known at that tick's time, so they are the values that would have been published then. A dead collector's jobs are taken back when their leases expire; collections whose time has passed are recorded as gaps. |
+
+The cost of the watermark is that an official tick is published a moment after T, not
+at T. In a one-hour run on real data it was under a second for every tick (times are
+stored in whole seconds, and every tick was stamped with its own second). The value is
+still "as of T".
+
+That run used two collectors and one publisher on the live sources: 12 official ticks
+and 180 indicative values, all OK, with zero replay mismatches. The collector holding
+the stream lease and then the publisher were killed during it. Each was restarted
+within a second and took its lease back, and no tick or stream count was missed.
+
+`index up` is only a supervisor. It restarts a process that dies, with a growing delay,
+and stops everything if one keeps failing. It holds nothing the processes need, so they
+can also be started by hand with `index collect` and `index publish`.
+
+Tests start real processes on an accelerated clock, kill a collector and then the
+publisher with `SIGKILL` in the middle of a run, and check that no tick is missing or
+repeated, that the feed matches the database line for line, and that every value
+replays exactly.
+
+What each local piece stands for in a production deployment:
+
+| Here | In production |
+|---|---|
+| SQLite file | Postgres. Rows are stamped by the database's own clock, which also removes clock differences between machines |
+| `leases` table | Advisory locks or a coordination service |
+| Job claim by guarded update | A worker pool using `SELECT ... FOR UPDATE SKIP LOCKED` |
+| Heartbeat and watermark rows | The same idea; watermarks are how stream processors decide a time window is complete |
+| `index up` | A container orchestrator or systemd |
+| JSONL feed file | A message log or WebSocket fan-out, fed from the database in the same order |
+| `index collect --source youtube` | One deployment per source, scaled to its rate limit |
+
 ## Live data
 
 The same pipeline runs on real data from four free sources that need no key. The live
@@ -314,8 +381,14 @@ with whoever owns the formula.
   The live runs were short and low in volume.
 - **Corrections do not cascade.** Revising one tick of a smoothed formula does not recompute
   the later ticks that depended on it.
-- **Single process.** Job leases make a second worker safe in principle, but that is not
-  tested.
+- **One machine, one clock.** The processes are separate but share a machine and its
+  clock. Across machines the database must be the clock, as the table above says; that
+  is described, not built.
+- **SQLite has one writer at a time.** Several collectors show correct coordination,
+  not higher write throughput.
+- **A stalled former publisher could still write a feed line.** The database refuses a
+  second value for a tick, but the feed file has no such guard. A real feed needs a
+  fencing token.
 - **Real-time mode is lightly tested.** Tests drive it with a scripted clock, and it has
   run for a few hours on real data, not for days.
 - **The stream keeps its 24-hour window in memory.** After a restart it is reloaded from
@@ -340,6 +413,7 @@ attention_index/
   scheduler.py worker.py ratelimit.py collector.py faults.py adapters/    collection
   formulas.py registry.py runs.py metrics.py                              formulas, tracking
   engine.py publisher.py replay.py                                        publishing, replay
+  coordination.py supervisor.py status.py   heartbeats, watermarks, leases; processes
   app.py cli.py      wiring and the `index` command
-tests/               336 tests, none using the network
+tests/               352 tests, none using the network
 ```

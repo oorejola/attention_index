@@ -5,8 +5,9 @@ passed between parts and in which format.
 
 ## 0. Formats at a glance
 
-There is no Parquet, no message queue and no network service. One process, one SQLite
-file, and plain files at the edges.
+There is no Parquet, no message queue and no network service. One SQLite file, plain
+files at the edges, and either one process (the simulation) or several that share the
+file (section 10).
 
 | Where | Format |
 |---|---|
@@ -474,7 +475,148 @@ Everything takes the time from the injected clock, never from the system. So the
 simulated week in the tests and a real run execute the same code; only the clock differs.
 At equal times, collection runs before publishing (publishing has a later priority).
 
-## 10. Where each part lives
+## 10. Separate processes
+
+The single loop of section 9 is used for simulation, where exact repeatability matters.
+In operation, collection and publishing are separate operating-system processes. They
+pass nothing to each other directly: everything goes through the database.
+
+```mermaid
+flowchart TD
+    UP["index up (supervisor)<br/>starts children, restarts on failure,<br/>stops all on a signal"]
+    UP -- "starts" --> C1
+    UP -- "starts" --> C2
+    UP -- "starts" --> PB
+
+    subgraph C1["collector-1 (index collect)"]
+        direction TB
+        P1["job planner"] --- W1["worker"] --- S1["stream<br/>(holds the stream lease)"] --- H1["heartbeat"]
+    end
+    subgraph C2["collector-2 (index collect)"]
+        direction TB
+        P2["job planner"] --- W2["worker"] --- S2["stream<br/>(idle, no lease)"] --- H2["heartbeat"]
+    end
+    subgraph PB["publisher-1 (index publish)"]
+        direction TB
+        L["publish loop<br/>(holds the publisher lease)"] --- H3["heartbeat"]
+    end
+
+    C1 -- "jobs, raw_responses, observations<br/>processes row: heartbeat, watermark<br/>leases row" --> DB[("SQLite, WAL mode<br/>one writer at a time,<br/>others wait up to 10 s")]
+    C2 -- "same" --> DB
+    DB -- "observations<br/>watermarks of live collectors" --> PB
+    PB -- "index_values, index_inputs<br/>processes row, leases row" --> DB
+    PB -- "JSON lines" --> F["feeds"]
+```
+
+The extra tables this needs:
+
+| Table | Columns | Purpose |
+|---|---|---|
+| `processes` | name, role, pid, started_at, heartbeat_at, watermark, detail | Who is alive, and each collector's watermark |
+| `leases` | name, holder, acquired_at, expires_at | Work only one process may do: `publisher`, `stream:<source>` |
+| `settings` | key, value (JSON) | The shared clock, when it is accelerated |
+| `alerts` | at, process, text | Alerts from every process, readable by `index status` |
+
+`jobs` gains `lease_owner`, the collector that ran the job.
+
+### 10a. The watermark
+
+The snapshot rule uses rows with `available_at < T`. With two processes, this can go
+wrong without care:
+
+```mermaid
+sequenceDiagram
+    participant C as Collector
+    participant D as Database
+    participant P as Publisher
+    Note over C,P: Without a watermark
+    C->>D: begin write, row stamped T − 1
+    P->>D: at T: read snapshot (row not visible yet)
+    P->>D: publish tick T without the row
+    C->>D: commit
+    Note over D: A later replay of tick T sees the row.<br/>Published value and replay disagree.
+```
+
+Two rules prevent it:
+
+1. **A row is stamped when it is committed.** In a live run `available_at` is read from
+   the clock inside the write transaction (`Clock.stamp`), after the database's write
+   lock is held. The clock of a process never goes backwards.
+2. **Each collector states a watermark W** in its `processes` row every loop turn, in
+   its own write transaction: "nothing I commit from now on is stamped before W".
+
+```mermaid
+sequenceDiagram
+    participant C as Collector
+    participant D as Database
+    participant P as Publisher
+    Note over C,P: With a watermark
+    C->>D: begin write, row stamped T − 1
+    P->>D: at T: collector's watermark is T − 2, so wait
+    C->>D: commit
+    C->>D: heartbeat: watermark = T
+    P->>D: watermark ≥ T: read snapshot (row visible)
+    P->>D: publish tick T, as of T
+```
+
+- A collector whose heartbeat is older than 10 seconds is treated as dead and not waited
+  for. Whatever it was writing was rolled back, and if it returns its next stamp is later.
+- A collector that is alive but silent, for example in a long fetch, is waited for at
+  most `publish_grace_seconds` (2). That is safe because a fetch is never made inside a
+  write transaction, so it cannot be holding back an old stamp.
+- Times are stored in whole seconds. "Stamped before T" therefore means "committed
+  before the second T began".
+
+### 10b. Leases
+
+```mermaid
+stateDiagram-v2
+    [*] --> Free
+    Free --> HeldByA: A acquires (expires in 10 s)
+    HeldByA --> HeldByA: A renews every 3 s
+    HeldByA --> Free: A releases on a clean stop
+    HeldByA --> Expired: A dies or stalls
+    Expired --> HeldByB: B acquires
+    HeldByB --> HeldByB: B renews
+```
+
+When a process finds its renewal refused, another has taken over, and it stops the
+leased work at once: a collector stops reading the stream and forgets its window; a
+publisher stands by. A new stream holder loads the last 24 hours from the search API
+before it writes a value.
+
+### 10c. Claims between collectors
+
+| Shared thing | How two collectors stay out of each other's way |
+|---|---|
+| Creating a job | Unique (source, artist, scheduled time): the second insert is ignored |
+| Running a job | The claim is `UPDATE … WHERE status = 'PENDING'`. One row changes for the winner, none for the loser, who skips the job. Every later write to the job names the status it expects in the same way, and a mismatch undoes that worker's whole transaction |
+| A dead worker's job | Its lease on the job runs out; any worker takes it back |
+| Rate limit and quota | The token bucket and the quota counter are database rows, read and written in one transaction |
+| First collection at start | Skipped for a source and artist that already has a job within its last cadence |
+
+### 10d. A publisher that was down
+
+```mermaid
+flowchart TD
+    S["Publisher starts or takes over the lease"] --> F["Open the feed files, find the last line sent,<br/>send any stored values that are missing"]
+    F --> L["Last official tick stored = L"]
+    L --> M{"Ticks between L and now?"}
+    M -- "yes (up to 96)" --> C["Compute each from the snapshot as of its own time.<br/>Same value as would have been published then.<br/>published_at records that it is late."]
+    M -- "no" --> N["Continue with the next tick"]
+    C --> N
+```
+
+### 10e. The accelerated clock
+
+`index up --speed 600` stores a clock in `settings`: a real moment, the clock time at
+that moment, and the speed. Every process started against the database reads the same
+accelerated time, so real, concurrent processes can run a simulated day in minutes. The
+tests use this to kill processes in the middle of a run. Intervals that are about
+process liveness (heartbeat, lease, grace period) are scaled with the speed, so they
+keep the same length in real time.
+
+## 11. Where each part lives
 
 | Part | File |
 |---|---|
@@ -491,4 +633,6 @@ At equal times, collection runs before publishing (publishing has a later priori
 | Formulas, registry, runs, comparison | `formulas.py`, `registry.py`, `runs.py`, `metrics.py` |
 | Replay and explain | `replay.py` |
 | Freshness report | `freshness.py` |
+| Heartbeats, watermarks, leases, shared clock | `coordination.py` |
+| Supervisor and status report | `supervisor.py`, `status.py` |
 | Wiring and commands | `app.py`, `cli.py` |

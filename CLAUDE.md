@@ -29,8 +29,11 @@ if __name__ == '__main__':
 ```
 
 ## Determinism rules (these are correctness rules, not style)
-- Never read the wall clock (`datetime.now`, `time.time`) outside `runtime.Clock.wall_time`.
-  All code takes time from the injected `Clock`.
+- Never read the wall clock (`datetime.now`, `time.time`) outside `runtime.Clock`
+  (`system_time` is the one place). All code takes time from the injected `Clock`.
+  Durations for sleeping or timing a call (`time.monotonic`, `time.sleep`) are fine.
+- A row written in a live run takes its time from `Clock.stamp()`, called inside the
+  write transaction. Several processes rely on this to agree on what was known when.
 - Never use unseeded randomness. Derive every random stream from an explicit seed.
 - Never iterate a set or rely on dict order from external input when the order affects
   output. Sort first.
