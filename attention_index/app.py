@@ -1,0 +1,408 @@
+import datetime
+import logging
+import typing
+
+from attention_index import registry, runs
+from attention_index.alerts import Alerts
+from attention_index.collector import build_collector
+from attention_index.config import Config
+from attention_index.destination import JsonlDestination, SqliteDestination
+from attention_index.engine import compute_tick
+from attention_index.faults import FaultPlan
+from attention_index.interfaces import FormulaSpec
+from attention_index.models import RunMode
+from attention_index.publisher import Publisher, tick_times
+from attention_index.replay import VerifyResult, verify_run
+from attention_index.runtime import Clock, Mode, Runtime
+from attention_index.store import Store
+from attention_index.util.jsonutil import canonical_json
+from attention_index.util.timeutil import from_iso, to_iso
+
+_logger = logging.getLogger(__name__)
+
+# Collection starts this long before the first publish tick, so that even the daily
+# source has reported once and the first tick is not NOT_READY.
+WARMUP = datetime.timedelta(hours=25)
+
+# Collection callbacks run before the publish callback when both fall on the same second.
+_PUBLISH_PRIORITY = 10
+
+
+class SimulationSummary(typing.NamedTuple):
+    start: datetime.datetime
+    end: datetime.datetime
+    live_run_ids: tuple[int, ...]
+    shadow_run_ids: tuple[int, ...]
+    ticks_published: int
+    alerts: tuple[str, ...]
+
+
+class PromotionResult(typing.NamedTuple):
+    formula_id: str
+    effective_at: datetime.datetime
+    live: bool
+    # artist -> candidate value minus current live value at the latest live tick. This is
+    # the step a trader would see if the switch happened now.
+    level_jump: dict
+
+
+def _policy(config: Config) -> dict:
+    policy = {}
+    for source in config.sources:
+        policy[source.source_id] = {
+            'carried_after_seconds': source.carried_after_seconds,
+            'halt_after_seconds': source.halt_after_seconds,
+        }
+    return policy
+
+
+def register_all(store: Store, config: Config, directory: str, now: datetime.datetime):
+    specs = registry.load_all(directory)
+    # Parents first, so that a child never fails because its parent is not there yet.
+    pending = list(specs)
+    registered = set()
+    for spec in registry.list_specs(store):
+        registered.add(spec.formula_id)
+    while pending:
+        progressed = False
+        remaining = []
+        for spec in pending:
+            if spec.parent_id is not None and spec.parent_id not in registered:
+                remaining.append(spec)
+                continue
+            registry.register(store, spec, now, live=True, config=config)
+            registered.add(spec.formula_id)
+            progressed = True
+        if not progressed:
+            raise registry.FormulaValidationError(
+                'formula parents form a cycle or are missing'
+            )
+        pending = remaining
+
+
+# The live formula at T is the promotion with the latest effective_at <= T. Ties go to
+# the most recent promotion.
+def live_formula_at(store: Store, tick_at: datetime.datetime) -> str | None:
+    row = store.conn.execute(
+        'SELECT formula_id FROM promotions WHERE effective_at <= ? '
+        'ORDER BY effective_at DESC, promotion_id DESC LIMIT 1',
+        (to_iso(tick_at),),
+    ).fetchone()
+    if row is None:
+        return None
+    return row[0]
+
+
+def list_promotions(store: Store) -> list[dict]:
+    rows = store.conn.execute(
+        'SELECT promotion_id, formula_id, effective_at, created_at, level_jump_json, notes '
+        'FROM promotions ORDER BY effective_at, promotion_id'
+    ).fetchall()
+    result = []
+    for row in rows:
+        result.append(
+            {
+                'promotion_id': row[0],
+                'formula_id': row[1],
+                'effective_at': row[2],
+                'created_at': row[3],
+                'level_jump': row[4],
+                'notes': row[5],
+            }
+        )
+    return result
+
+
+def _latest_live_tick(store: Store) -> datetime.datetime | None:
+    row = store.conn.execute(
+        'SELECT MAX(v.tick_at) FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+        "WHERE r.mode = 'LIVE'"
+    ).fetchone()
+    if row is None or row[0] is None:
+        return None
+    return from_iso(row[0])
+
+
+def _level_jump(store: Store, config: Config, candidate: FormulaSpec) -> dict:
+    tick_at = _latest_live_tick(store)
+    if tick_at is None:
+        return {}
+    function = registry.resolve_function(candidate.function)
+    jumps = {}
+    for artist in config.artists:
+        row = store.conn.execute(
+            'SELECT v.value FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+            "WHERE r.mode = 'LIVE' AND v.artist = ? AND v.tick_at = ? "
+            'ORDER BY v.revision DESC, v.value_id DESC LIMIT 1',
+            (artist.artist_id, to_iso(tick_at)),
+        ).fetchone()
+        # Computed but not written: run_id 0 is never stored.
+        tick = compute_tick(
+            store, config, candidate, function, 0, artist.artist_id, tick_at, {}, tick_at
+        )
+        if row is None or row[0] is None or tick.value is None:
+            jumps[artist.artist_id] = None
+            continue
+        jumps[artist.artist_id] = tick.value - row[0]
+    return jumps
+
+
+# Makes a registered formula the live one from effective_at. Dry run unless live=True.
+# Values already published are never touched: the old formula's run simply ends and a
+# new run begins at the switch.
+def promote(
+    store: Store,
+    config: Config,
+    formula_id: str,
+    effective_at: datetime.datetime,
+    now: datetime.datetime,
+    live: bool = False,
+    notes: str | None = None,
+) -> PromotionResult:
+    spec = registry.get_spec(store, formula_id)
+    latest = _latest_live_tick(store)
+    if latest is not None and effective_at <= latest:
+        raise ValueError(
+            f'effective_at {to_iso(effective_at)} is not after the latest published tick '
+            f'{to_iso(latest)}: a promotion cannot rewrite published values'
+        )
+    jump = _level_jump(store, config, spec)
+    if live:
+        with store.transaction() as conn:
+            conn.execute(
+                'INSERT INTO promotions (formula_id, effective_at, created_at, '
+                'level_jump_json, notes) VALUES (?, ?, ?, ?, ?)',
+                (
+                    formula_id,
+                    to_iso(effective_at),
+                    to_iso(now),
+                    canonical_json(jump),
+                    notes,
+                ),
+            )
+    return PromotionResult(formula_id, effective_at, live, jump)
+
+
+# Live and shadow runs are long-lived: one per formula version and mode. A restart
+# continues the same run, so stateful formulas keep their state.
+def find_or_create_run(
+    store: Store,
+    config: Config,
+    spec: FormulaSpec,
+    mode: RunMode,
+    now: datetime.datetime,
+    start_at: datetime.datetime,
+) -> int:
+    existing = runs.list_runs(store, formula_id=spec.formula_id, mode=mode)
+    for record in reversed(existing):
+        if record.formula_hash == spec.formula_hash:
+            return record.run_id
+    return runs.create_run(
+        store,
+        spec,
+        mode,
+        now,
+        start_at=start_at,
+        policy=_policy(config),
+        git_commit=runs.git_commit(),
+    )
+
+
+class App:
+    def __init__(
+        self,
+        store: Store,
+        config: Config,
+        clock: Clock,
+        alerts: Alerts,
+        feed_dir: str | None = None,
+        fault_plan: FaultPlan | None = None,
+        shadow_ids: typing.Sequence[str] = (),
+    ):
+        self._store = store
+        self._config = config
+        self._clock = clock
+        self._alerts = alerts
+        self._shadow_ids = tuple(shadow_ids)
+        self._collector = build_collector(store, config, clock, alerts, fault_plan)
+        destinations = [SqliteDestination(store)]
+        if feed_dir is not None:
+            destinations.append(JsonlDestination(feed_dir))
+        self._publisher = Publisher(store, config, clock, destinations, alerts)
+        self._live_run_ids = []
+        self._shadow_run_ids = []
+        self._ticks_published = 0
+
+    @property
+    def collector(self):
+        return self._collector
+
+    @property
+    def publisher(self) -> Publisher:
+        return self._publisher
+
+    @property
+    def live_run_ids(self) -> tuple[int, ...]:
+        return tuple(self._live_run_ids)
+
+    @property
+    def shadow_run_ids(self) -> tuple[int, ...]:
+        return tuple(self._shadow_run_ids)
+
+    @property
+    def ticks_published(self) -> int:
+        return self._ticks_published
+
+    # Collection begins at collect_from; publishing begins at the first tick at or after
+    # publish_from.
+    def attach(
+        self,
+        runtime: Runtime,
+        collect_from: datetime.datetime,
+        publish_from: datetime.datetime,
+    ):
+        self._collector.attach(runtime, collect_from)
+        interval = self._config.publish_interval_seconds
+        far = publish_from + datetime.timedelta(seconds=interval)
+        first = tick_times(publish_from, far, interval)[0]
+        runtime.scheduler.schedule_interval(
+            self._on_tick,
+            first,
+            datetime.timedelta(seconds=interval),
+            priority=_PUBLISH_PRIORITY,
+        )
+
+    def _run_for(
+        self, formula_id: str, mode: RunMode, tick_at: datetime.datetime, seen: list
+    ):
+        spec = registry.get_spec(self._store, formula_id)
+        function = registry.resolve_function(spec.function)
+        run_id = find_or_create_run(
+            self._store, self._config, spec, mode, self._clock.now, tick_at
+        )
+        if run_id not in seen:
+            seen.append(run_id)
+        return run_id, spec, function
+
+    def _on_tick(self, tick_at: datetime.datetime):
+        live_id = live_formula_at(self._store, tick_at)
+        if live_id is None:
+            raise RuntimeError(f'no formula has been promoted for tick {to_iso(tick_at)}')
+        run_id, spec, function = self._run_for(
+            live_id, RunMode.LIVE, tick_at, self._live_run_ids
+        )
+        ticks = self._publisher.publish_tick(run_id, spec, function, tick_at)
+        self._ticks_published += len(ticks)
+
+        # Shadow formulas see exactly the same snapshots, are stored, and are never
+        # sent to the feed.
+        for shadow_id in self._shadow_ids:
+            if shadow_id == live_id:
+                continue
+            shadow_run, shadow_spec, shadow_function = self._run_for(
+                shadow_id, RunMode.SHADOW, tick_at, self._shadow_run_ids
+            )
+            self._publisher.run_ticks(
+                shadow_run, shadow_spec, shadow_function, [tick_at], write_feeds=False
+            )
+
+
+# Runs the whole pipeline on simulated time over [start, end). Calling it again on the
+# same database with a later window continues where the last call stopped.
+def simulate(
+    store: Store,
+    config: Config,
+    start: datetime.datetime,
+    end: datetime.datetime,
+    live_formula: str,
+    alerts: Alerts,
+    formula_dir: str = 'formulas',
+    shadow_ids: typing.Sequence[str] = (),
+    feed_dir: str | None = None,
+    fault_plan: FaultPlan | None = None,
+) -> SimulationSummary:
+    register_all(store, config, formula_dir, start)
+
+    has_jobs = store.conn.execute('SELECT COUNT(*) FROM jobs').fetchone()[0] > 0
+    if has_jobs:
+        collect_from = start
+    else:
+        collect_from = start - WARMUP
+
+    if live_formula_at(store, start) is None:
+        with store.transaction() as conn:
+            conn.execute(
+                'INSERT INTO promotions (formula_id, effective_at, created_at, notes) '
+                'VALUES (?, ?, ?, ?)',
+                (live_formula, to_iso(start), to_iso(start), 'initial live formula'),
+            )
+
+    clock = Clock(collect_from)
+    runtime = Runtime(Mode.BACKTEST, clock, end)
+    app = App(store, config, clock, alerts, feed_dir, fault_plan, shadow_ids)
+    app.attach(runtime, collect_from, start)
+    runtime.run()
+
+    sent = ()
+    if hasattr(alerts, 'sent'):
+        sent = tuple(alerts.sent)
+    return SimulationSummary(
+        start, end, app.live_run_ids, app.shadow_run_ids, app.ticks_published, sent
+    )
+
+
+# Computes each formula over [start, end) from stored observations. It uses the same
+# Publisher.run_ticks path as live publishing, with feeds switched off.
+def backtest(
+    store: Store,
+    config: Config,
+    formula_ids: typing.Sequence[str],
+    start: datetime.datetime,
+    end: datetime.datetime,
+    alerts: Alerts,
+) -> list[int]:
+    ticks = tick_times(start, end, config.publish_interval_seconds)
+    fingerprint = runs.data_fingerprint(store, start, end)
+    publisher = Publisher(store, config, Clock(end), [SqliteDestination(store)], alerts)
+    run_ids = []
+    for formula_id in formula_ids:
+        spec = registry.get_spec(store, formula_id)
+        function = registry.resolve_function(spec.function)
+        run_id = runs.create_run(
+            store,
+            spec,
+            RunMode.BACKTEST,
+            end,
+            start_at=start,
+            end_at=end,
+            policy=_policy(config),
+            git_commit=runs.git_commit(),
+        )
+        written = publisher.run_ticks(run_id, spec, function, ticks, write_feeds=False)
+        published = 0
+        for tick in written:
+            if tick.value is not None:
+                published += 1
+        runs.finish_run(
+            store, run_id, {'ticks': len(written), 'published': published}, fingerprint
+        )
+        run_ids.append(run_id)
+    return run_ids
+
+
+# Replays every value of the given runs (default: all runs) and checks that today's
+# snapshot still selects the inputs that were recorded.
+def verify(
+    store: Store, config: Config, run_ids: typing.Sequence[int] | None = None
+) -> list[VerifyResult]:
+    if run_ids is None:
+        run_ids = []
+        for record in runs.list_runs(store):
+            run_ids.append(record.run_id)
+    results = []
+    for run_id in run_ids:
+        record = runs.get_run(store, run_id)
+        spec = registry.get_spec(store, record.formula_id)
+        function = registry.resolve_function(spec.function)
+        results.append(verify_run(store, config, run_id, function, spec))
+    return results
