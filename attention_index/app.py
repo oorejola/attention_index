@@ -1,5 +1,6 @@
 import datetime
 import logging
+import posixpath
 import typing
 
 from attention_index import registry, runs
@@ -239,6 +240,11 @@ def config_for_run(config: Config, policy: dict | None) -> Config:
     return config._replace(sources=tuple(sources))
 
 
+class _QuietAlerts(Alerts):
+    def send(self, message: str):
+        return
+
+
 class App:
     def __init__(
         self,
@@ -263,6 +269,17 @@ class App:
         # Values committed to the database but not yet in the feed (a crash between the
         # two) are sent now, whichever live run they belong to.
         self._publisher.catch_up()
+        # The fast value has its own feed and raises no alerts of its own: it reads the
+        # same inputs as the official tick, which already alerts.
+        self._indicative = None
+        self._indicative_run_ids = []
+        if config.indicative_interval_seconds is not None:
+            fast = [SqliteDestination(store)]
+            if feed_dir is not None:
+                fast.append(JsonlDestination(posixpath.join(feed_dir, 'indicative')))
+            self._indicative = Publisher(
+                store, config, clock, fast, _QuietAlerts(), RunMode.INDICATIVE
+            )
         self._live_run_ids = []
         self._shadow_run_ids = []
         self._ticks_published = 0
@@ -282,6 +299,10 @@ class App:
     @property
     def shadow_run_ids(self) -> tuple[int, ...]:
         return tuple(self._shadow_run_ids)
+
+    @property
+    def indicative_run_ids(self) -> tuple[int, ...]:
+        return tuple(self._indicative_run_ids)
 
     @property
     def ticks_published(self) -> int:
@@ -305,6 +326,24 @@ class App:
             datetime.timedelta(seconds=interval),
             priority=_PUBLISH_PRIORITY,
         )
+        if self._indicative is not None:
+            fast = self._config.indicative_interval_seconds
+            far = publish_from + datetime.timedelta(seconds=fast)
+            runtime.scheduler.schedule_interval(
+                self._on_indicative,
+                tick_times(publish_from, far, fast)[0],
+                datetime.timedelta(seconds=fast),
+                priority=_PUBLISH_PRIORITY,
+            )
+
+    def _on_indicative(self, tick_at: datetime.datetime):
+        live_id = live_formula_at(self._store, tick_at)
+        if live_id is None:
+            return
+        run_id, spec, function = self._run_for(
+            live_id, RunMode.INDICATIVE, tick_at, self._indicative_run_ids
+        )
+        self._indicative.publish_tick(run_id, spec, function, tick_at)
 
     def _run_for(
         self, formula_id: str, mode: RunMode, tick_at: datetime.datetime, seen: list
@@ -461,6 +500,8 @@ def create_bootstrap_jobs(
     job_ids = []
     with store.transaction():
         for source in config.sources:
+            if source.mode == 'stream':
+                continue
             for index, artist in enumerate(config.artists):
                 scheduled_at = now + datetime.timedelta(seconds=index)
                 job_id = create_job(store, source, artist.artist_id, scheduled_at, now)
@@ -562,6 +603,7 @@ def run_live(
     else:
         app.attach(runtime, start, start)
     runtime.run()
+    app.collector.stop_streams()
 
     sent = ()
     if hasattr(alerts, 'sent'):

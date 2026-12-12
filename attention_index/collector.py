@@ -1,7 +1,7 @@
 import datetime
 import typing
 
-from attention_index.adapters.base import load_adapter
+from attention_index.adapters.base import load_adapter, load_stream
 from attention_index.alerts import Alerts
 from attention_index.config import Config
 from attention_index.faults import FaultPlan
@@ -37,6 +37,7 @@ class Collector:
         worker: Worker,
         states: SourceStates,
         gates: dict[str, SourceGate],
+        streams: tuple = (),
     ):
         self._config = config
         self._clock = clock
@@ -44,6 +45,15 @@ class Collector:
         self._worker = worker
         self._states = states
         self._gates = gates
+        self._streams = streams
+
+    @property
+    def streams(self) -> tuple:
+        return self._streams
+
+    def stop_streams(self):
+        for stream in self._streams:
+            stream.stop()
 
     @property
     def worker(self) -> Worker:
@@ -57,6 +67,8 @@ class Collector:
     def attach(self, runtime: Runtime, start_time: datetime.datetime):
         self._planner.attach(runtime, start_time)
         runtime.register_process(self._worker)
+        for stream in self._streams:
+            stream.attach(runtime, start_time)
 
     def gate(self, source_id: str) -> CallGate:
         return self._gates[source_id]
@@ -86,16 +98,22 @@ def build_collector(
     states = SourceStates(store)
     adapters = {}
     gates = {}
+    streams = []
     for source in config.sources:
+        gates[source.source_id] = SourceGate(store, source, clock)
+        states.ensure(source.source_id)
+        if source.mode == 'stream':
+            streams.append(
+                load_stream(source, config.artists, config.seed, store, clock, alerts)
+            )
+            continue
         adapter = load_adapter(source, config.artists, config.seed)
         if fault_plan is not None:
             adapter = fault_plan.wrap(source, adapter)
         adapters[source.source_id] = adapter
-        gates[source.source_id] = SourceGate(store, source, clock)
-        states.ensure(source.source_id)
     planner = JobPlanner(store, config, clock)
     worker = Worker(store, config, clock, alerts, adapters, gates, states)
-    return Collector(config, clock, planner, worker, states, gates)
+    return Collector(config, clock, planner, worker, states, gates, tuple(streams))
 
 
 # Writes observations for every slot with start <= slot < end that has no job yet, and
@@ -114,6 +132,8 @@ def backfill(
     gate = OpenGate()
     slots = []
     for source in config.sources:
+        if source.mode == 'stream':
+            continue
         adapter = load_adapter(source, config.artists, config.seed)
         for artist_index, artist in enumerate(config.artists):
             for slot in slots_between(source, artist_index, start, end):

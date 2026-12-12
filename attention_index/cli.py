@@ -11,6 +11,7 @@ from attention_index.alerts import LogAlerts
 from attention_index.collector import backfill
 from attention_index.config import load_config
 from attention_index.faults import load_fault_plan
+from attention_index.freshness import format_freshness, freshness
 from attention_index.interfaces import SourceError
 from attention_index.metrics import compare_runs, format_comparison
 from attention_index.models import USABLE_STATUSES
@@ -28,15 +29,25 @@ _DEFAULT_START = '2026-12-01T00:00:00Z'
 _PROFILES = {
     'synthetic': {
         'config': 'config',
+        'sources': 'sources.yaml',
         'formulas': 'formulas',
         'db': 'out/index.db',
         'feed': 'published',
     },
     'live': {
         'config': 'config/live',
+        'sources': 'sources.yaml',
         'formulas': 'formulas/live',
         'db': 'out/live.db',
         'feed': 'published_live',
+    },
+    # The live sources with Bluesky read from its stream, and a fast indicative value.
+    'stream': {
+        'config': 'config/live',
+        'sources': 'sources_stream.yaml',
+        'formulas': 'formulas/live',
+        'db': 'out/live_stream.db',
+        'feed': 'published_stream',
     },
 }
 
@@ -51,6 +62,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument('--db', help='SQLite database path')
     parser.add_argument('--config', help='Config directory')
+    parser.add_argument('--sources', help='Sources file inside the config directory')
     parser.add_argument('--formulas', help='Formula directory')
     commands = parser.add_subparsers(dest='command', required=True)
 
@@ -100,6 +112,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
 
     commands.add_parser('runs', help='List runs, formulas and promotions')
+
+    fresh = commands.add_parser(
+        'freshness', help='Report how old inputs are at each tick'
+    )
+    fresh.add_argument('--run', type=int, help='Run id (default: latest live run)')
 
     probe = commands.add_parser(
         'probe', help='Fetch each source once and print the result'
@@ -364,12 +381,24 @@ def _backfill(args, config) -> int:
     return 0
 
 
+def _freshness(args, config) -> int:
+    store = _open_store(args.db)
+    print(format_freshness(freshness(store, args.run)))
+    store.close()
+    return 0
+
+
 def _probe(args, config) -> int:
     now = Clock().wall_time()
     gate = OpenGate()
     failures = 0
     for source in config.sources:
         if args.source and source.source_id != args.source:
+            continue
+        if source.mode == 'stream':
+            print(
+                f'{source.source_id:<10} is a stream; it has nothing to fetch on demand'
+            )
             continue
         adapter = load_adapter(source, config.artists, config.seed)
         for artist in config.artists:
@@ -449,13 +478,14 @@ _COMMANDS = {
     'runs': _runs,
     'backfill': _backfill,
     'probe': _probe,
+    'freshness': _freshness,
     'live': _live,
 }
 
 
 def _apply_profile(args: argparse.Namespace):
     defaults = _PROFILES[args.profile]
-    for name in ('config', 'formulas', 'db'):
+    for name in ('config', 'sources', 'formulas', 'db'):
         if getattr(args, name) is None:
             setattr(args, name, defaults[name])
     if hasattr(args, 'feed') and args.feed is None:
@@ -464,7 +494,7 @@ def _apply_profile(args: argparse.Namespace):
 
 def _main(args: argparse.Namespace) -> int:
     _apply_profile(args)
-    config = load_config(args.config)
+    config = load_config(args.config, args.sources)
     return _COMMANDS[args.command](args, config)
 
 

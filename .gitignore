@@ -8,7 +8,6 @@ __pycache__/
 *.db-journal
 *.db-wal
 *.db-shm
-published/
-published_live/
+published*/
 out/
 .DS_Store

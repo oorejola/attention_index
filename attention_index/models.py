@@ -39,6 +39,8 @@ class RunMode(enum.Enum):
     LIVE = 'LIVE'
     SHADOW = 'SHADOW'
     BACKTEST = 'BACKTEST'
+    # The live formula on a shorter interval, between official ticks.
+    INDICATIVE = 'INDICATIVE'
 
 
 class Observation(typing.NamedTuple):

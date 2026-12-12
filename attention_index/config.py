@@ -44,6 +44,16 @@ class SourceConfig(typing.NamedTuple):
     halt_after_seconds: int
     # Adapter-specific settings, for example page_size and max_pages.
     options: dict
+    # Optional second fetch per slot, this long before the cadence boundary. The first
+    # fetch (lead_seconds) is the safety net; this one is as late as is safe, so the
+    # tick normally uses data only seconds old. None switches it off.
+    refresh_lead_seconds: int | None = None
+    # Artist n's second fetch starts n * refresh_stagger_seconds later.
+    refresh_stagger_seconds: int = 2
+    # 'poll': fetched by scheduled jobs through a SourceAdapter.
+    # 'stream': fed continuously; `adapter` is then a stream class that writes its own
+    # observations (see adapters/bluesky_stream.py).
+    mode: str = 'poll'
 
 
 class Config(typing.NamedTuple):
@@ -51,6 +61,8 @@ class Config(typing.NamedTuple):
     publish_interval_seconds: int
     artists: tuple[ArtistConfig, ...]
     sources: tuple[SourceConfig, ...]
+    # Optional fast value between official ticks, in seconds. None switches it off.
+    indicative_interval_seconds: int | None = None
 
     def source(self, source_id: str) -> SourceConfig:
         for source in self.sources:
@@ -99,6 +111,15 @@ def _parse_source(source_id: str, raw: dict) -> SourceConfig:
             raise ValueError(f"metric '{metric}' has invalid type '{metric_type}'")
     if raw['carried_after_seconds'] >= raw['halt_after_seconds']:
         raise ValueError(f"source '{source_id}': carried_after must be below halt_after")
+    mode = raw.get('mode', 'poll')
+    if mode not in ('poll', 'stream'):
+        raise ValueError(f"source '{source_id}': mode must be 'poll' or 'stream'")
+    refresh_lead = raw.get('refresh_lead_seconds')
+    if refresh_lead is not None and not 0 < refresh_lead < raw['lead_seconds']:
+        raise ValueError(
+            f"source '{source_id}': refresh_lead_seconds must be above 0 and below "
+            'lead_seconds'
+        )
     return SourceConfig(
         source_id,
         raw['adapter'],
@@ -118,12 +139,16 @@ def _parse_source(source_id: str, raw: dict) -> SourceConfig:
         raw['carried_after_seconds'],
         raw['halt_after_seconds'],
         dict(raw.get('options', {})),
+        refresh_lead,
+        raw.get('refresh_stagger_seconds', 2),
+        mode,
     )
 
 
-def load_config(config_dir: str) -> Config:
+# sources_file lets one artist list be combined with different source setups.
+def load_config(config_dir: str, sources_file: str = 'sources.yaml') -> Config:
     artists_raw = _read_yaml(posixpath.join(config_dir, 'artists.yaml'))
-    sources_raw = _read_yaml(posixpath.join(config_dir, 'sources.yaml'))
+    sources_raw = _read_yaml(posixpath.join(config_dir, sources_file))
 
     artists = []
     for raw in artists_raw['artists']:
@@ -138,6 +163,7 @@ def load_config(config_dir: str) -> Config:
         sources_raw['publish_interval_seconds'],
         tuple(artists),
         tuple(sources),
+        sources_raw.get('indicative_interval_seconds'),
     )
     # Fails early if two sources declare the same metric name.
     config.metric_sources()

@@ -1,0 +1,101 @@
+seed: 20261212
+publish_interval_seconds: 900
+# A fast value between official ticks. It is stored as its own run and has its own feed.
+indicative_interval_seconds: 60
+
+# Live profile with Bluesky read from its live stream instead of polled.
+# Compare with sources.yaml: only the bluesky block differs, plus the line above.
+sources:
+  youtube:
+    adapter: attention_index.adapters.youtube_rss.YouTubeRss
+    cadence_seconds: 3600
+    lead_seconds: 120
+    stagger_seconds: 20
+    refresh_lead_seconds: 30
+    refresh_stagger_seconds: 5
+    metrics:
+      youtube_channel_views: int
+      youtube_channel_ratings: int
+      youtube_uploads_24h: int
+    rate_per_minute: 20
+    quotas: {}
+    max_attempts: 4
+    backoff_base_seconds: 5
+    backoff_max_seconds: 120
+    lease_seconds: 120
+    breaker_failures: 5
+    breaker_open_seconds: 900
+    carried_after_seconds: 3660
+    halt_after_seconds: 10800
+    options: {}
+
+  bluesky:
+    # Every public post arrives over one WebSocket; posts naming an artist are counted.
+    # The count is written every emit_seconds, emit_lead_seconds before the boundary, so
+    # each tick finds a value only a few seconds old.
+    mode: stream
+    adapter: attention_index.adapters.bluesky_stream.BlueskyStream
+    cadence_seconds: 30
+    lead_seconds: 5
+    stagger_seconds: 0
+    metrics:
+      bluesky_posts: int              # matching posts created in the last 24 hours
+    rate_per_minute: 30
+    quotas: {}
+    max_attempts: 1
+    backoff_base_seconds: 3
+    backoff_max_seconds: 60
+    lease_seconds: 90
+    breaker_failures: 8
+    breaker_open_seconds: 300
+    # Age is measured from the stream's own clock, so a stalled or lagging stream shows
+    # up here without any special handling.
+    carried_after_seconds: 90
+    halt_after_seconds: 900
+    options:
+      emit_seconds: 30
+      emit_lead_seconds: 5
+      stall_seconds: 60
+      # Used once at start, to load the 24 hours before the stream was joined.
+      page_size: 100
+      max_pages: 5
+
+  deezer:
+    adapter: attention_index.adapters.deezer.Deezer
+    cadence_seconds: 86400
+    lead_seconds: 600
+    stagger_seconds: 10
+    metrics:
+      deezer_fans: int
+    rate_per_minute: 20
+    quotas: {}
+    max_attempts: 5
+    backoff_base_seconds: 10
+    backoff_max_seconds: 600
+    lease_seconds: 60
+    breaker_failures: 5
+    breaker_open_seconds: 1800
+    carried_after_seconds: 86460
+    halt_after_seconds: 172800
+    options: {}
+
+  wikipedia:
+    adapter: attention_index.adapters.wikipedia.Wikipedia
+    cadence_seconds: 86400
+    lead_seconds: 600
+    stagger_seconds: 10
+    metrics:
+      wikipedia_views: int
+      wikipedia_views_mobile: int
+      wikipedia_views_desktop: int
+    rate_per_minute: 20
+    quotas: {}
+    max_attempts: 5
+    backoff_base_seconds: 10
+    backoff_max_seconds: 600
+    lease_seconds: 60
+    breaker_failures: 5
+    breaker_open_seconds: 1800
+    carried_after_seconds: 216000
+    halt_after_seconds: 345600
+    options: {}

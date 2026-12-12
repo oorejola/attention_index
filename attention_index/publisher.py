@@ -47,6 +47,7 @@ class Publisher:
         clock: Clock,
         destinations: list[Destination],
         alerts: Alerts,
+        feed_mode: RunMode = RunMode.LIVE,
     ):
         if not destinations:
             raise ValueError('at least the database destination is required')
@@ -56,6 +57,9 @@ class Publisher:
         self._database = destinations[0]
         self._feeds = list(destinations[1:])
         self._alerts = alerts
+        # The kind of run this publisher's feeds carry. The official feed carries LIVE
+        # runs; the fast feed carries INDICATIVE runs.
+        self._feed_mode = feed_mode
         # run_id -> (spec, function) last used in this process. Lets revise find the
         # formula of a run without being told again.
         self._formulas = {}
@@ -173,7 +177,7 @@ class Publisher:
                 params.append(run_id)
             else:
                 sql += ' AND run_id NOT IN (SELECT run_id FROM runs WHERE mode != ?)'
-                params.append(RunMode.LIVE.value)
+                params.append(self._feed_mode.value)
             sql += ' ORDER BY value_id'
             rows = self._store.conn.execute(sql, params).fetchall()
             for row in rows:

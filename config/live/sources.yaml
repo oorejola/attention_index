@@ -12,8 +12,11 @@ sources:
     # A channel's latest uploads with view and rating counts. Not a keyword search.
     adapter: attention_index.adapters.youtube_rss.YouTubeRss
     cadence_seconds: 3600
-    lead_seconds: 300
+    lead_seconds: 120
     stagger_seconds: 20
+    # A second fetch just before the hour; the first one is the safety net.
+    refresh_lead_seconds: 30
+    refresh_stagger_seconds: 5
     metrics:
       youtube_channel_views: int      # total views across the uploads listed
       youtube_channel_ratings: int    # total ratings across the uploads listed
@@ -34,8 +37,11 @@ sources:
     # Public post search. Stands in for Reddit, which blocks requests without a login.
     adapter: attention_index.adapters.bluesky.Bluesky
     cadence_seconds: 900
-    lead_seconds: 180
+    lead_seconds: 60
     stagger_seconds: 10
+    # A second fetch just before the tick; the first one is the safety net.
+    refresh_lead_seconds: 20
+    refresh_stagger_seconds: 3
     metrics:
       bluesky_posts: int              # matching posts created in the last 24 hours
       bluesky_likes: int

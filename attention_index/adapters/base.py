@@ -47,6 +47,22 @@ def load_adapter(
     return adapter_class(source, artists, seed)
 
 
+# A stream source is built with the store, clock and alerts as well, because it writes
+# its own observations instead of answering fetches.
+def load_stream(
+    source: SourceConfig,
+    artists: tuple[ArtistConfig, ...],
+    seed: int,
+    store,
+    clock,
+    alerts,
+):
+    module_name, _, class_name = source.adapter.rpartition('.')
+    module = importlib.import_module(module_name)
+    stream_class = getattr(module, class_name)
+    return stream_class(source, artists, seed, store, clock, alerts)
+
+
 # ---- Helpers for live adapters ---------------------------------------------------------
 
 
