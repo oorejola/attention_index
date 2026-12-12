@@ -9,5 +9,6 @@ __pycache__/
 *.db-wal
 *.db-shm
 published/
+published_live/
 out/
 .DS_Store

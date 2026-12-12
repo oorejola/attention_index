@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+ <link rel="self" href="http://www.youtube.com/feeds/videos.xml?channel_id=UCmU3DZhJ08_W6hh7Pf3zurw"/>
+ <id>yt:channel:mU3DZhJ08_W6hh7Pf3zurw</id>
+ <yt:channelId>mU3DZhJ08_W6hh7Pf3zurw</yt:channelId>
+ <title>charlixcx</title>
+ <link rel="alternate" href="https://www.youtube.com/channel/UCmU3DZhJ08_W6hh7Pf3zurw"/>
+ <author>
+  <name>charlixcx</name>
+  <uri>https://www.youtube.com/channel/UCmU3DZhJ08_W6hh7Pf3zurw</uri>
+ </author>
+ <published>2007-04-06T16:35:38+00:00</published>
+</feed>

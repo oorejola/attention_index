@@ -16,7 +16,8 @@ artists:
     name: Charli XCX
     keywords: ["charli xcx"]
     ids:
-      youtube_channel: UCmU3DZhJ08_W6hh7Pf3zurw
+      # The @officialcharlixcx channel. The older @charlixcx channel has an empty feed.
+      youtube_channel: UCOvEMf00DnwdkpOCRWdc6uA
       bluesky_query: '"charli xcx"'
       deezer_artist: 1462230
       wikipedia_title: Charli_XCX

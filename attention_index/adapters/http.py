@@ -58,12 +58,7 @@ def urllib_transport(url: str, headers: dict, timeout_seconds: float) -> HttpRes
         return HttpResponse(
             error.code, _lower_keys(error.headers), body, time.monotonic() - started
         )
-    except (
-        urllib.error.URLError,
-        socket.timeout,
-        TimeoutError,
-        ConnectionError,
-    ) as error:
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
         raise TransientError(f'no response from {_host(url)}: {error}') from error
 
 

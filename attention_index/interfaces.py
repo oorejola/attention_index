@@ -57,7 +57,7 @@ class FetchResult(typing.NamedTuple):
     request: dict
     payload: dict
     # Time the fetch took. Synthetic adapters set this to simulate latency and late
-    # arrivals. Live adapters leave it at zero because real time has already passed.
+    # arrivals. Live adapters set it to the measured duration of their calls.
     latency: datetime.timedelta
     detail: str | None
     # The moment the measurement describes, when that is not the time of the fetch. A

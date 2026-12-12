@@ -6,11 +6,15 @@ import posixpath
 import sys
 
 from attention_index import app, registry, runs
+from attention_index.adapters.base import load_adapter
 from attention_index.alerts import LogAlerts
 from attention_index.collector import backfill
 from attention_index.config import load_config
 from attention_index.faults import load_fault_plan
+from attention_index.interfaces import SourceError
 from attention_index.metrics import compare_runs, format_comparison
+from attention_index.models import USABLE_STATUSES
+from attention_index.ratelimit import OpenGate
 from attention_index.replay import explain
 from attention_index.runtime import Clock
 from attention_index.store import Store
@@ -19,12 +23,35 @@ from attention_index.util.timeutil import from_iso, to_iso
 
 _DEFAULT_START = '2026-12-01T00:00:00Z'
 
+# A profile is a set of defaults. `synthetic` is the seeded simulation; `live` is the
+# free real sources. Any of the four can still be overridden one by one.
+_PROFILES = {
+    'synthetic': {
+        'config': 'config',
+        'formulas': 'formulas',
+        'db': 'out/index.db',
+        'feed': 'published',
+    },
+    'live': {
+        'config': 'config/live',
+        'formulas': 'formulas/live',
+        'db': 'out/live.db',
+        'feed': 'published_live',
+    },
+}
+
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog='index')
-    parser.add_argument('--db', default='out/index.db', help='SQLite database path')
-    parser.add_argument('--config', default='config', help='Config directory')
-    parser.add_argument('--formulas', default='formulas', help='Formula directory')
+    parser.add_argument(
+        '--profile',
+        choices=sorted(_PROFILES),
+        default='synthetic',
+        help='Sets the defaults for --config, --formulas, --db and the feed directory',
+    )
+    parser.add_argument('--db', help='SQLite database path')
+    parser.add_argument('--config', help='Config directory')
+    parser.add_argument('--formulas', help='Formula directory')
     commands = parser.add_subparsers(dest='command', required=True)
 
     run = commands.add_parser('run', help='Run the pipeline on simulated time')
@@ -33,7 +60,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     run.add_argument('--formula', default='prompt_v1', help='Initial live formula')
     run.add_argument('--shadow', action='append', default=[], help='Shadow formula id')
     run.add_argument('--faults', help='Fault plan YAML')
-    run.add_argument('--feed', default='published', help='Feed output directory')
+    run.add_argument('--feed', help='Feed output directory')
     run.add_argument('--fresh', action='store_true', help='Delete the database and feed')
 
     replay = commands.add_parser('replay', help='Recompute and check published values')
@@ -73,6 +100,20 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
 
     commands.add_parser('runs', help='List runs, formulas and promotions')
+
+    probe = commands.add_parser(
+        'probe', help='Fetch each source once and print the result'
+    )
+    probe.add_argument('--source', help='Source id (default: all)')
+    probe.add_argument('--artist', help='Artist id (default: all)')
+
+    live = commands.add_parser('live', help='Run the pipeline on the real clock')
+    live.add_argument('--hours', type=float, default=2.0)
+    live.add_argument(
+        '--once', action='store_true', help='Collect once, publish one tick'
+    )
+    live.add_argument('--formula', default='live_v1', help='Initial live formula')
+    live.add_argument('--feed', help='Feed output directory')
 
     fill = commands.add_parser('backfill', help='Write past observations (estimated)')
     fill.add_argument('--from', dest='start', required=True)
@@ -323,6 +364,79 @@ def _backfill(args, config) -> int:
     return 0
 
 
+def _probe(args, config) -> int:
+    now = Clock().wall_time()
+    gate = OpenGate()
+    failures = 0
+    for source in config.sources:
+        if args.source and source.source_id != args.source:
+            continue
+        adapter = load_adapter(source, config.artists, config.seed)
+        for artist in config.artists:
+            if args.artist and artist.artist_id != args.artist:
+                continue
+            label = f'{source.source_id:<10} {artist.artist_id:<15}'
+            try:
+                result = adapter.fetch(artist.artist_id, now, gate)
+            except SourceError as error:
+                failures += 1
+                print(f'{label} ERROR    {type(error).__name__}: {error}')
+                continue
+            if result.status not in USABLE_STATUSES:
+                failures += 1
+            window = ''
+            if result.window_end is not None:
+                window = f'  data up to {to_iso(result.window_end)}'
+            print(
+                f'{label} {result.status.value:<8} '
+                f'{result.latency.total_seconds():>5.2f}s  {result.metrics}{window}'
+            )
+            if result.detail:
+                print(f'{"":<26} note: {result.detail}')
+    if failures:
+        return 1
+    return 0
+
+
+def _live(args, config) -> int:
+    store = _open_store(args.db)
+    alerts = LogAlerts()
+    summary = app.run_live(
+        store,
+        config,
+        args.hours,
+        args.formula,
+        alerts,
+        args.formulas,
+        feed_dir=args.feed,
+        once=args.once,
+    )
+    counts = store.conn.execute(
+        'SELECT v.status, COUNT(*) FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+        "WHERE r.mode = 'LIVE' GROUP BY v.status ORDER BY v.status"
+    ).fetchall()
+    jobs = store.conn.execute(
+        'SELECT status, COUNT(*) FROM jobs GROUP BY status ORDER BY status'
+    ).fetchall()
+    print(f'live run {to_iso(summary.start)} to {to_iso(summary.end)} (real data)')
+    print(f'jobs by status: {dict(jobs)}')
+    print(f'live ticks by status (all time): {dict(counts)}')
+    print(f'alerts raised: {len(summary.alerts)}')
+    rows = store.conn.execute(
+        'SELECT v.artist, v.tick_at, v.value, v.status, v.flags_json FROM index_values v '
+        "JOIN runs r ON r.run_id = v.run_id WHERE r.mode = 'LIVE' AND v.tick_at = "
+        '(SELECT MAX(v2.tick_at) FROM index_values v2 JOIN runs r2 ON r2.run_id = v2.run_id '
+        "WHERE r2.mode = 'LIVE') ORDER BY v.artist"
+    ).fetchall()
+    for artist, tick_at, value, status, flags in rows:
+        shown = 'no value'
+        if value is not None:
+            shown = f'{value:.2f}'
+        print(f'  {artist:<15} {tick_at}  {shown:>9}  {status}  {flags}')
+    store.close()
+    return 0
+
+
 _COMMANDS = {
     'run': _run,
     'replay': _replay,
@@ -334,10 +448,22 @@ _COMMANDS = {
     'explain': _explain,
     'runs': _runs,
     'backfill': _backfill,
+    'probe': _probe,
+    'live': _live,
 }
 
 
+def _apply_profile(args: argparse.Namespace):
+    defaults = _PROFILES[args.profile]
+    for name in ('config', 'formulas', 'db'):
+        if getattr(args, name) is None:
+            setattr(args, name, defaults[name])
+    if hasattr(args, 'feed') and args.feed is None:
+        args.feed = defaults['feed']
+
+
 def _main(args: argparse.Namespace) -> int:
+    _apply_profile(args)
     config = load_config(args.config)
     return _COMMANDS[args.command](args, config)
 

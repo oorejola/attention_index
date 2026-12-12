@@ -13,10 +13,11 @@ from attention_index.interfaces import FormulaSpec
 from attention_index.models import RunMode
 from attention_index.publisher import Publisher, tick_times
 from attention_index.replay import VerifyResult, verify_run
-from attention_index.runtime import Clock, Mode, Runtime
+from attention_index.runtime import Clock, Mode, Process, Runtime
+from attention_index.scheduler import create_job
 from attention_index.store import Store
 from attention_index.util.jsonutil import canonical_json
-from attention_index.util.timeutil import from_iso, to_iso
+from attention_index.util.timeutil import floor_to_interval, from_iso, to_iso
 
 _logger = logging.getLogger(__name__)
 
@@ -316,6 +317,10 @@ class App:
             seen.append(run_id)
         return run_id, spec, function
 
+    # Publishes one tick outside the regular schedule.
+    def publish(self, tick_at: datetime.datetime):
+        self._on_tick(tick_at)
+
     def _on_tick(self, tick_at: datetime.datetime):
         live_id = live_formula_at(self._store, tick_at)
         if live_id is None:
@@ -437,3 +442,130 @@ def verify(
         run_config = config_for_run(config, record.policy)
         results.append(verify_run(store, run_config, run_id, function, spec))
     return results
+
+
+# ---- Live runs -------------------------------------------------------------------------
+
+# How long a --once run waits for the first collection of every source before it
+# publishes with whatever has arrived.
+_ONCE_LIMIT = datetime.timedelta(minutes=5)
+_ONCE_SETTLE = datetime.timedelta(seconds=2)
+
+
+# Collects every source for every artist straight away, without waiting for each
+# source's next scheduled slot. A daily source would otherwise leave the index NOT_READY
+# for up to a day after start.
+def create_bootstrap_jobs(
+    store: Store, config: Config, now: datetime.datetime
+) -> list[int]:
+    job_ids = []
+    with store.transaction():
+        for source in config.sources:
+            for index, artist in enumerate(config.artists):
+                scheduled_at = now + datetime.timedelta(seconds=index)
+                job_id = create_job(store, source, artist.artist_id, scheduled_at, now)
+                if job_id is not None:
+                    job_ids.append(job_id)
+    return job_ids
+
+
+def _open_job_count(store: Store, job_ids: list[int]) -> int:
+    count = 0
+    for job_id in job_ids:
+        row = store.conn.execute(
+            'SELECT status FROM jobs WHERE job_id = ?', (job_id,)
+        ).fetchone()
+        if row is not None and row[0] in ('PENDING', 'LEASED'):
+            count += 1
+    return count
+
+
+# For a --once run: when the first collection of every source has finished, publish a
+# single tick and stop.
+class _PublishOnce(Process):
+    def __init__(self, store: Store, runtime: Runtime, app: App, job_ids: list[int]):
+        self._store = store
+        self._runtime = runtime
+        self._app = app
+        self._job_ids = job_ids
+        self._scheduled = False
+
+    def cycle(self) -> bool:
+        if self._scheduled:
+            return False
+        if _open_job_count(self._store, self._job_ids) > 0:
+            return False
+        self._scheduled = True
+        # A value is used only if it was available strictly before the tick, so the
+        # tick is placed just after the last collection finished.
+        latest = self._runtime.clock.now
+        for job_id in self._job_ids:
+            row = self._store.conn.execute(
+                'SELECT MAX(available_at) FROM observations WHERE job_id = ?', (job_id,)
+            ).fetchone()
+            if row[0] is not None and from_iso(row[0]) > latest:
+                latest = from_iso(row[0])
+        tick_at = latest + _ONCE_SETTLE
+        self._runtime.scheduler.schedule_once(tick_at, self._publish, _PUBLISH_PRIORITY)
+        return True
+
+    def _publish(self, tick_at: datetime.datetime):
+        self._app.publish(tick_at)
+        self._runtime.stop()
+
+
+# Runs the pipeline on the real clock. The code path is the one simulate() uses; only the
+# clock differs. With once=True it collects every source once, publishes one tick and
+# returns.
+def run_live(
+    store: Store,
+    config: Config,
+    hours: float,
+    live_formula: str,
+    alerts: Alerts,
+    formula_dir: str,
+    feed_dir: str | None = None,
+    once: bool = False,
+    clock: Clock | None = None,
+    sleep_seconds: float = 0.5,
+) -> SimulationSummary:
+    if clock is None:
+        clock = Clock()
+    clock.measure_time(clock.wall_time())
+    start = clock.now
+    register_all(store, config, formula_dir, start)
+
+    if live_formula_at(store, start) is None:
+        effective_at = floor_to_interval(start, config.publish_interval_seconds)
+        with store.transaction() as conn:
+            conn.execute(
+                'INSERT INTO promotions (formula_id, effective_at, created_at, notes) '
+                'VALUES (?, ?, ?, ?)',
+                (
+                    live_formula,
+                    to_iso(effective_at),
+                    to_iso(start),
+                    'initial live formula',
+                ),
+            )
+
+    if once:
+        end = start + _ONCE_LIMIT
+    else:
+        end = start + datetime.timedelta(hours=hours)
+    runtime = Runtime(Mode.LIVE, clock, end, sleep_seconds)
+    app = App(store, config, clock, alerts, feed_dir)
+    job_ids = create_bootstrap_jobs(store, config, start)
+    if once:
+        app.collector.attach(runtime, start)
+        runtime.register_process(_PublishOnce(store, runtime, app, job_ids))
+    else:
+        app.attach(runtime, start, start)
+    runtime.run()
+
+    sent = ()
+    if hasattr(alerts, 'sent'):
+        sent = tuple(alerts.sent)
+    return SimulationSummary(
+        start, clock.now, app.live_run_ids, app.shadow_run_ids, app.ticks_published, sent
+    )
