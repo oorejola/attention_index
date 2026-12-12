@@ -344,6 +344,13 @@ class Worker(Process):
             self._on_permanent(job, source, attempt, now, fetched, error)
         except TransientError as error:
             self._on_transient(job, source, attempt, now, fetched, error)
+        except Exception as error:  # noqa: BLE001
+            # An error the adapter did not classify, for example a bug in a parser. It is
+            # handled as a failed attempt of this one job, so a single bad source cannot
+            # stop collection and publishing for everything else.
+            reason = f'unexpected {type(error).__name__}: {error}'
+            self._alerts.send(f'{self._label(job)}: {reason}')
+            self._on_transient(job, source, attempt, now, fetched, TransientError(reason))
 
     # The metrics that read 0 although their previous usable value was clearly not 0.
     def _suspicious_zeros(
@@ -380,6 +387,9 @@ class Worker(Process):
         latency = datetime.timedelta(0)
         for item in fetched:
             latency += item.latency
+        window_end = now
+        if result.window_end is not None:
+            window_end = result.window_end
         with self._store.transaction():
             raw_ids = self._store_raw(job, attempt, now, fetched)
             notes = []
@@ -417,7 +427,7 @@ class Worker(Process):
                 raw_ids[-1],
                 job.artist,
                 job.scheduled_at,
-                now,
+                window_end,
                 now + latency,
                 result,
                 False,

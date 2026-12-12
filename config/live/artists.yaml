@@ -1,0 +1,31 @@
+# Live profile. `ids` holds what each live source needs to find the artist.
+#   youtube_channel   channel id for the uploads feed
+#   bluesky_query     search text for post search
+#   deezer_artist     numeric Deezer artist id
+#   wikipedia_title   English Wikipedia article title
+artists:
+  - id: bad_bunny
+    name: Bad Bunny
+    keywords: ["bad bunny"]
+    ids:
+      youtube_channel: UCmBA_wu8xGg1OfOkfW13Q0Q
+      bluesky_query: '"bad bunny"'
+      deezer_artist: 10583405
+      wikipedia_title: Bad_Bunny
+  - id: charli_xcx
+    name: Charli XCX
+    keywords: ["charli xcx"]
+    ids:
+      youtube_channel: UCmU3DZhJ08_W6hh7Pf3zurw
+      bluesky_query: '"charli xcx"'
+      deezer_artist: 1462230
+      wikipedia_title: Charli_XCX
+  - id: cameron_winter
+    name: Cameron Winter
+    keywords: ["cameron winter"]
+    ids:
+      # No channel of his own was found, so this is his band's channel (Geese).
+      youtube_channel: UCY1iN9fT5gG7sG3oAAkkQtQ
+      bluesky_query: '"cameron winter"'
+      deezer_artist: 71668762
+      wikipedia_title: Cameron_Winter

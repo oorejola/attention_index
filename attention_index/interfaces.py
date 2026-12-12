@@ -60,6 +60,10 @@ class FetchResult(typing.NamedTuple):
     # arrivals. Live adapters leave it at zero because real time has already passed.
     latency: datetime.timedelta
     detail: str | None
+    # The moment the measurement describes, when that is not the time of the fetch. A
+    # daily series that is a day behind sets this to the end of the day it covers, so
+    # the age of the input is measured from the data and not from the collection.
+    window_end: datetime.datetime | None = None
 
 
 # Passed to an adapter so that every API call is checked against the rate limit and the

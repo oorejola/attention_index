@@ -10,6 +10,9 @@ class ArtistConfig(typing.NamedTuple):
     keywords: tuple[str, ...]
     # Parameters for the synthetic data generator only.
     synthetic: dict
+    # Identifiers that live sources need, for example a channel id or an article title.
+    # Each adapter documents the keys it reads.
+    ids: dict
 
 
 class SourceConfig(typing.NamedTuple):
@@ -86,6 +89,7 @@ def _parse_artist(raw: dict) -> ArtistConfig:
         raw['name'],
         tuple(raw['keywords']),
         raw.get('synthetic', {}),
+        raw.get('ids', {}),
     )
 
 

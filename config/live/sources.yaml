@@ -1,0 +1,99 @@
+seed: 20261212
+publish_interval_seconds: 900
+
+# Live profile: free sources that need no key (checked 2026-12-12).
+# To swap a source, change its `adapter` path or replace its block. Nothing else changes.
+#
+# Age of an input = tick time - window_end.
+#   carried_after_seconds   older than this means a scheduled collection is missing
+#   halt_after_seconds      older than this is too old to publish
+sources:
+  youtube:
+    # A channel's latest uploads with view and rating counts. Not a keyword search.
+    adapter: attention_index.adapters.youtube_rss.YouTubeRss
+    cadence_seconds: 3600
+    lead_seconds: 300
+    stagger_seconds: 20
+    metrics:
+      youtube_channel_views: int      # total views across the uploads listed
+      youtube_channel_ratings: int    # total ratings across the uploads listed
+      youtube_uploads_24h: int        # uploads published in the last 24 hours
+    rate_per_minute: 20
+    quotas: {}
+    max_attempts: 4
+    backoff_base_seconds: 5
+    backoff_max_seconds: 120
+    lease_seconds: 120
+    breaker_failures: 5
+    breaker_open_seconds: 900
+    carried_after_seconds: 3660
+    halt_after_seconds: 10800
+    options: {}
+
+  bluesky:
+    # Public post search. Stands in for Reddit, which blocks requests without a login.
+    adapter: attention_index.adapters.bluesky.Bluesky
+    cadence_seconds: 900
+    lead_seconds: 180
+    stagger_seconds: 10
+    metrics:
+      bluesky_posts: int              # matching posts created in the last 24 hours
+      bluesky_likes: int
+      bluesky_reposts: int
+      bluesky_replies: int
+    rate_per_minute: 30
+    quotas: {}
+    max_attempts: 5
+    backoff_base_seconds: 3
+    backoff_max_seconds: 60
+    lease_seconds: 90
+    breaker_failures: 8
+    breaker_open_seconds: 300
+    carried_after_seconds: 960
+    halt_after_seconds: 3600
+    options:
+      page_size: 100
+      max_pages: 5                    # more matches than this gives TRUNCATED
+
+  deezer:
+    # Fan count. Stands in for Spotify followers, which the Spotify API no longer returns.
+    adapter: attention_index.adapters.deezer.Deezer
+    cadence_seconds: 86400
+    lead_seconds: 600
+    stagger_seconds: 10
+    metrics:
+      deezer_fans: int
+    rate_per_minute: 20
+    quotas: {}
+    max_attempts: 5
+    backoff_base_seconds: 10
+    backoff_max_seconds: 600
+    lease_seconds: 60
+    breaker_failures: 5
+    breaker_open_seconds: 1800
+    carried_after_seconds: 86460
+    halt_after_seconds: 172800
+    options: {}
+
+  wikipedia:
+    # Daily article views by people (not bots). The newest day is one to two days old,
+    # so the thresholds are measured from the day the data covers.
+    adapter: attention_index.adapters.wikipedia.Wikipedia
+    cadence_seconds: 86400
+    lead_seconds: 600
+    stagger_seconds: 10
+    metrics:
+      wikipedia_views: int            # latest complete day, all access
+      wikipedia_views_mobile: int
+      wikipedia_views_desktop: int
+    rate_per_minute: 20
+    quotas: {}
+    max_attempts: 5
+    backoff_base_seconds: 10
+    backoff_max_seconds: 600
+    lease_seconds: 60
+    breaker_failures: 5
+    breaker_open_seconds: 1800
+    carried_after_seconds: 216000     # 2.5 days
+    halt_after_seconds: 345600        # 4 days
+    options: {}

@@ -1,9 +1,11 @@
+import datetime
 import importlib
 import math
 import random
 
 from attention_index.config import ArtistConfig, SourceConfig
-from attention_index.interfaces import SourceAdapter
+from attention_index.interfaces import FetchResult, PermanentError, SourceAdapter
+from attention_index.models import ObsStatus
 from attention_index.util.jsonutil import sha256_hex
 
 
@@ -43,3 +45,32 @@ def load_adapter(
     module = importlib.import_module(module_name)
     adapter_class = getattr(module, class_name)
     return adapter_class(source, artists, seed)
+
+
+# ---- Helpers for live adapters ---------------------------------------------------------
+
+
+# The identifier a live source needs for an artist, from the `ids` block of the artist
+# config. A missing id is a configuration error, so retrying will not help.
+def artist_source_id(artists: tuple[ArtistConfig, ...], artist_id: str, key: str):
+    for artist in artists:
+        if artist.artist_id == artist_id:
+            if key not in artist.ids:
+                raise PermanentError(f"artist '{artist_id}' has no '{key}' in its ids")
+            return artist.ids[key]
+    raise PermanentError(f"unknown artist '{artist_id}'")
+
+
+# The source answered, but not in the shape the adapter understands. The start of the
+# body is kept so the change can be investigated from the stored raw response.
+def invalid_result(
+    request: dict, body_text: str, detail: str, elapsed_seconds: float
+) -> FetchResult:
+    return FetchResult(
+        ObsStatus.INVALID,
+        {},
+        request,
+        {'unparsed_body': body_text[:4000]},
+        datetime.timedelta(seconds=elapsed_seconds),
+        detail,
+    )

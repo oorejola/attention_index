@@ -1,0 +1,10 @@
+id: live_v1
+function: attention_index.formulas.WEIGHTED_LOG
+params:
+  scale: 100
+  weights:
+    youtube_channel_views: 0.3
+    bluesky_posts: 0.3
+    wikipedia_views: 0.25
+    deezer_fans: 0.15
+notes: First formula for the keyless live sources. Weights are starting values.

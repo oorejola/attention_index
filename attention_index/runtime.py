@@ -148,31 +148,34 @@ class Runtime:
         if self._mode == Mode.LIVE:
             self._clock.measure_time(self._clock.wall_time())
 
-        while self._running:
-            # The run covers [start, end_time): nothing at end_time itself is executed.
-            if self._clock.now >= self._end_time:
-                break
+        try:
+            while self._running:
+                # The run covers [start, end_time): nothing at end_time itself is executed.
+                if self._clock.now >= self._end_time:
+                    break
 
-            progressed = False
-            for process in self._processes:
-                if process.cycle():
-                    progressed = True
-            if progressed:
-                continue
+                progressed = False
+                for process in self._processes:
+                    if process.cycle():
+                        progressed = True
+                if progressed:
+                    continue
 
-            if self._mode == Mode.LIVE:
-                time.sleep(self._sleep_seconds)
-                self._clock.measure_time(self._clock.wall_time())
-                continue
+                if self._mode == Mode.LIVE:
+                    time.sleep(self._sleep_seconds)
+                    self._clock.measure_time(self._clock.wall_time())
+                    continue
 
-            wake = self._earliest_wake()
-            if wake is None or wake >= self._end_time:
-                self._clock.measure_time(self._end_time)
-                break
-            if wake <= self._clock.now:
-                # A process says it has work now but did none. Stop instead of spinning.
-                _logger.error('no progress at %s, stopping', self._clock.now)
-                break
-            self._clock.measure_time(wake)
+                wake = self._earliest_wake()
+                if wake is None or wake >= self._end_time:
+                    self._clock.measure_time(self._end_time)
+                    break
+                if wake <= self._clock.now:
+                    # A process says it has work now but did none. Stop instead of spinning.
+                    _logger.error('no progress at %s, stopping', self._clock.now)
+                    break
+                self._clock.measure_time(wake)
+        except KeyboardInterrupt:
+            _logger.info('interrupted, stopping at %s', self._clock.now)
 
         self._running = False
