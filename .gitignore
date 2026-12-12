@@ -1,0 +1,13 @@
+prototype_plan*.txt
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+published/
+out/
+.DS_Store

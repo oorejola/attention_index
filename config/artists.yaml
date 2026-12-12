@@ -1,0 +1,36 @@
+# The demo universe. Adding an artist is a config change only.
+# The `synthetic` block feeds the seeded data generator and has no effect on live sources.
+artists:
+  - id: bad_bunny
+    name: Bad Bunny
+    keywords: ["bad bunny"]
+    synthetic:
+      youtube_videos_per_day: 220      # matching videos published per 24h
+      youtube_views_per_video: 9000    # median views a new video gathers in its first 24h
+      reddit_posts_per_day: 260
+      spotify_followers: 104000000
+      spotify_daily_growth: 0.0004
+  - id: charli_xcx
+    name: Charli XCX
+    keywords: ["charli xcx"]
+    synthetic:
+      youtube_videos_per_day: 90
+      youtube_views_per_video: 4000
+      reddit_posts_per_day: 140
+      spotify_followers: 6300000
+      spotify_daily_growth: 0.0010
+      # A real breakout: video and post rates multiply for a while. Used to measure how
+      # quickly each formula responds to a genuine jump.
+      events:
+        - start: "2026-12-04T14:00:00Z"
+          hours: 18
+          multiplier: 4.0
+  - id: cameron_winter
+    name: Cameron Winter
+    keywords: ["cameron winter"]
+    synthetic:
+      youtube_videos_per_day: 12
+      youtube_views_per_video: 600
+      reddit_posts_per_day: 9
+      spotify_followers: 410000
+      spotify_daily_growth: 0.0030

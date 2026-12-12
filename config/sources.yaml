@@ -1,0 +1,77 @@
+seed: 20261212
+publish_interval_seconds: 900
+
+# Age of an input = tick time - window_end.
+#   carried_after_seconds = cadence + 60s. Any input older than that means at least one
+#                           scheduled collection is missing, so the tick is flagged CARRIED.
+#   halt_after_seconds    = the point at which the value is too old to publish.
+# These are starting values and should be tuned on real data.
+sources:
+  youtube:
+    adapter: attention_index.adapters.synthetic.SyntheticYouTube
+    cadence_seconds: 3600
+    lead_seconds: 300
+    stagger_seconds: 20
+    metrics:
+      youtube_views: int       # Y in the index definition
+      youtube_videos: int      # stored for future formulas
+      youtube_likes: int
+      youtube_comments: int
+    rate_per_minute: 60
+    quotas:
+      search: 100              # search.list calls per day (default YouTube quota)
+      stats: 10000             # all other calls per day
+    quota_reset_utc_hour: 8    # midnight Pacific, ignoring daylight saving
+    max_attempts: 4
+    backoff_base_seconds: 5
+    backoff_max_seconds: 120
+    lease_seconds: 120
+    breaker_failures: 5
+    breaker_open_seconds: 900
+    carried_after_seconds: 3660
+    halt_after_seconds: 10800
+    options:
+      page_size: 50
+      max_pages: 1             # 3 artists * 24 searches = 72 of 100 daily searches
+
+  reddit:
+    adapter: attention_index.adapters.synthetic.SyntheticReddit
+    cadence_seconds: 900
+    lead_seconds: 180
+    stagger_seconds: 10
+    metrics:
+      reddit_posts: int        # R in the index definition
+      reddit_upvotes: int
+      reddit_comments: int
+    rate_per_minute: 100
+    quotas: {}
+    max_attempts: 5
+    backoff_base_seconds: 3
+    backoff_max_seconds: 60
+    lease_seconds: 60
+    breaker_failures: 8
+    breaker_open_seconds: 300
+    carried_after_seconds: 960
+    halt_after_seconds: 3600
+    options:
+      page_size: 100
+      result_cap: 1000         # search stops returning results here: value is TRUNCATED
+
+  spotify:
+    adapter: attention_index.adapters.synthetic.SyntheticSpotify
+    cadence_seconds: 86400
+    lead_seconds: 600
+    stagger_seconds: 10
+    metrics:
+      spotify_followers: int   # S in the index definition
+    rate_per_minute: 60
+    quotas: {}
+    max_attempts: 5
+    backoff_base_seconds: 10
+    backoff_max_seconds: 600
+    lease_seconds: 60
+    breaker_failures: 5
+    breaker_open_seconds: 1800
+    carried_after_seconds: 86460
+    halt_after_seconds: 172800
+    options: {}
