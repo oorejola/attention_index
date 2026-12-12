@@ -1,0 +1,13 @@
+id: prompt_ema_v1
+parent: prompt_v1
+function: attention_index.formulas.WEIGHTED_LOG_EMA
+params:
+  scale: 100
+  weights:
+    youtube_views: 0.5
+    reddit_posts: 0.3
+    spotify_followers: 0.2
+  half_life_hours: 12
+notes: >-
+  prompt_v1 smoothed with an exponential moving average, half-life 12 hours. Uses the
+  real elapsed time between ticks, so a skipped tick does not distort the smoothing.

@@ -1,0 +1,9 @@
+id: prompt_v1
+function: attention_index.formulas.WEIGHTED_LOG
+params:
+  scale: 100
+  weights:
+    youtube_views: 0.5
+    reddit_posts: 0.3
+    spotify_followers: 0.2
+notes: Baseline definition. value = 100 * (0.5 ln(1+Y) + 0.3 ln(1+R) + 0.2 ln(1+S)).

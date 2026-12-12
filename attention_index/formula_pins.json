@@ -1,0 +1,10 @@
+{
+  "attention_index.formulas.WEIGHTED_LOG": {
+    "ast_hash": "4e3fd3a655807f98b664130cace43dbd84d8a436a800d1088f47a031338bd0f5",
+    "code_version": "1"
+  },
+  "attention_index.formulas.WEIGHTED_LOG_EMA": {
+    "ast_hash": "aeda744297080492da1c98d0338ef8934999341e7d9ab5c05dd606e9818a93df",
+    "code_version": "1"
+  }
+}

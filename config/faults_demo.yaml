@@ -1,0 +1,104 @@
+# Faults for the 7-day demo run that starts at 2026-12-01T00:00:00Z. Synthetic only.
+#
+# Each fault applies to fetches of `source` (and of `artist`, if given) whose fetch time
+# is in start <= now < end. Kinds:
+#   timeout, server_error   transient error, retried with backoff
+#   rate_limit              HTTP 429 with `retry_after` seconds (default 60)
+#   quota_exhausted         daily quota spent until the source's next quota reset
+#   permanent               403, not retried
+#   partial_page            paging breaks after `after_pages` successful calls (default 1)
+#   schema_change           `variant`: missing (default), type, negative or nan
+#   late                    `latency_seconds` added to the time the fetch takes
+#   crash                   the worker dies after the API calls, before anything is stored
+#   zero                    all metrics read 0; `confirm: false` zeroes only the first
+#                           fetch, so the re-fetch disagrees
+#
+# Collection slots, for orientation:
+#   youtube   hh:55:00, hh:55:20, hh:55:40
+#   reddit    :12, :27, :42, :57 past the hour, at seconds 00, 10, 20
+#   spotify   23:50:00, 23:50:10, 23:50:20
+faults:
+  # Reddit is down for 2.5 hours. Its input passes halt_after_seconds (1h), so ticks
+  # go CARRIED and then HALTED, and recover once collection resumes.
+  - source: reddit
+    kind: server_error
+    start: "2026-12-02T09:50:00Z"
+    end: "2026-12-02T12:20:00Z"
+    note: Reddit outage
+
+  # A short 429. The whole source pauses for 90 seconds, then all three artists collect.
+  - source: youtube
+    kind: rate_limit
+    retry_after: 90
+    start: "2026-12-01T15:55:00Z"
+    end: "2026-12-01T15:56:00Z"
+    note: YouTube 429
+
+  # The API reports the daily quota as spent. YouTube stops until the 08:00 UTC reset.
+  - source: youtube
+    kind: quota_exhausted
+    start: "2026-12-03T04:50:00Z"
+    end: "2026-12-03T05:30:00Z"
+    note: YouTube quota exhausted
+
+  # Paging breaks after the first page. Artists with more than 100 posts get PARTIAL.
+  - source: reddit
+    kind: partial_page
+    after_pages: 1
+    start: "2026-12-04T20:10:00Z"
+    end: "2026-12-04T20:14:00Z"
+    note: Reddit partial page
+
+  # The follower field disappears for one daily collection.
+  - source: spotify
+    kind: schema_change
+    variant: missing
+    start: "2026-12-04T23:00:00Z"
+    end: "2026-12-05T23:00:00Z"
+    note: Spotify schema change
+
+  # The result arrives after the 13:30 tick, so it is first used at 13:45.
+  - source: reddit
+    kind: late
+    latency_seconds: 400
+    start: "2026-12-06T13:25:00Z"
+    end: "2026-12-06T13:29:00Z"
+    note: late Reddit arrival
+
+  # The worker dies in the middle of a job. The lease expires and the job is retried.
+  - source: youtube
+    artist: bad_bunny
+    kind: crash
+    start: "2026-12-02T20:54:00Z"
+    end: "2026-12-02T20:56:00Z"
+    note: worker crash
+
+  # A wrong zero that the re-fetch does not confirm.
+  - source: reddit
+    artist: charli_xcx
+    kind: zero
+    confirm: false
+    start: "2026-12-05T16:40:00Z"
+    end: "2026-12-05T16:44:00Z"
+    note: unconfirmed zero
+
+  # Scattered timeouts, each shorter than the retry budget.
+  - source: reddit
+    kind: timeout
+    start: "2026-12-01T06:27:00Z"
+    end: "2026-12-01T06:27:15Z"
+  - source: spotify
+    artist: bad_bunny
+    kind: timeout
+    start: "2026-12-02T23:50:00Z"
+    end: "2026-12-02T23:50:08Z"
+  - source: youtube
+    artist: cameron_winter
+    kind: timeout
+    start: "2026-12-03T17:55:00Z"
+    end: "2026-12-03T17:55:55Z"
+  - source: reddit
+    artist: bad_bunny
+    kind: timeout
+    start: "2026-12-06T02:42:00Z"
+    end: "2026-12-06T02:42:05Z"
