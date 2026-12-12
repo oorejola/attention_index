@@ -328,9 +328,10 @@ class Worker(Process):
         try:
             result = adapter.fetch(job.artist, now, gate)
             fetched.append(result)
-            if self._suspicious_zeros(job, source, result):
+            first_zeros = self._suspicious_zeros(job, source, result)
+            if first_zeros:
                 fetched.append(adapter.fetch(job.artist, now, gate))
-            self._complete(job, source, attempt, now, fetched)
+            self._complete(job, source, attempt, now, fetched, first_zeros)
         except WorkerCrash as error:
             # Simulates the process dying: nothing is written and the job stays LEASED
             # until the lease runs out.
@@ -372,14 +373,34 @@ class Worker(Process):
         attempt: int,
         now: datetime.datetime,
         fetched: list[FetchResult],
+        first_zeros: list[str],
     ):
         result = fetched[-1]
+        # The answer exists only once every fetch has finished, so all latencies count.
+        latency = datetime.timedelta(0)
+        for item in fetched:
+            latency += item.latency
         with self._store.transaction():
             raw_ids = self._store_raw(job, attempt, now, fetched)
             notes = []
             if len(fetched) > 1:
-                confirmed = self._suspicious_zeros(job, source, result)
-                if confirmed:
+                second_zeros = self._suspicious_zeros(job, source, result)
+                confirmed = []
+                unconfirmed = []
+                for metric in second_zeros:
+                    if metric in first_zeros:
+                        confirmed.append(metric)
+                    else:
+                        unconfirmed.append(metric)
+                if unconfirmed:
+                    # A zero that only one of the two responses shows is not believed.
+                    # The result is stored without values instead of with a wrong zero.
+                    result = result._replace(status=ObsStatus.INVALID)
+                    notes.append(
+                        'the two responses disagree; zero seen only in the re-fetch for: '
+                        + ', '.join(unconfirmed)
+                    )
+                elif confirmed:
                     notes.append(
                         'zero after non-zero history, confirmed by a re-fetch: '
                         + ', '.join(confirmed)
@@ -397,7 +418,7 @@ class Worker(Process):
                 job.artist,
                 job.scheduled_at,
                 now,
-                now + result.latency,
+                now + latency,
                 result,
                 False,
                 notes,

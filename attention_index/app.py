@@ -46,6 +46,15 @@ class PromotionResult(typing.NamedTuple):
     level_jump: dict
 
 
+# Loads a registered formula together with its code. validate_spec refuses a spec whose
+# code_version or hash no longer matches the function, so changed code can never run
+# under an old formula id.
+def load_formula(store: Store, formula_id: str):
+    spec = registry.get_spec(store, formula_id)
+    function = registry.validate_spec(spec)
+    return spec, function
+
+
 def _policy(config: Config) -> dict:
     policy = {}
     for source in config.sources:
@@ -127,7 +136,7 @@ def _level_jump(store: Store, config: Config, candidate: FormulaSpec) -> dict:
     tick_at = _latest_live_tick(store)
     if tick_at is None:
         return {}
-    function = registry.resolve_function(candidate.function)
+    function = registry.validate_spec(candidate)
     jumps = {}
     for artist in config.artists:
         row = store.conn.execute(
@@ -193,9 +202,13 @@ def find_or_create_run(
     now: datetime.datetime,
     start_at: datetime.datetime,
 ) -> int:
+    # A run is one formula version under one set of age thresholds. If either changes,
+    # a new run begins, so every run's recorded policy is the one its values were made
+    # with.
+    policy = _policy(config)
     existing = runs.list_runs(store, formula_id=spec.formula_id, mode=mode)
     for record in reversed(existing):
-        if record.formula_hash == spec.formula_hash:
+        if record.formula_hash == spec.formula_hash and record.policy == policy:
             return record.run_id
     return runs.create_run(
         store,
@@ -203,9 +216,26 @@ def find_or_create_run(
         mode,
         now,
         start_at=start_at,
-        policy=_policy(config),
+        policy=policy,
         git_commit=runs.git_commit(),
     )
+
+
+# The config as it was for a run: the current config with the run's recorded age
+# thresholds put back, so replay judges carried and halted inputs as the run did.
+def config_for_run(config: Config, policy: dict | None) -> Config:
+    if not policy:
+        return config
+    sources = []
+    for source in config.sources:
+        recorded = policy.get(source.source_id)
+        if recorded is not None:
+            source = source._replace(
+                carried_after_seconds=recorded['carried_after_seconds'],
+                halt_after_seconds=recorded['halt_after_seconds'],
+            )
+        sources.append(source)
+    return config._replace(sources=tuple(sources))
 
 
 class App:
@@ -229,6 +259,9 @@ class App:
         if feed_dir is not None:
             destinations.append(JsonlDestination(feed_dir))
         self._publisher = Publisher(store, config, clock, destinations, alerts)
+        # Values committed to the database but not yet in the feed (a crash between the
+        # two) are sent now, whichever live run they belong to.
+        self._publisher.catch_up()
         self._live_run_ids = []
         self._shadow_run_ids = []
         self._ticks_published = 0
@@ -275,8 +308,7 @@ class App:
     def _run_for(
         self, formula_id: str, mode: RunMode, tick_at: datetime.datetime, seen: list
     ):
-        spec = registry.get_spec(self._store, formula_id)
-        function = registry.resolve_function(spec.function)
+        spec, function = load_formula(self._store, formula_id)
         run_id = find_or_create_run(
             self._store, self._config, spec, mode, self._clock.now, tick_at
         )
@@ -366,8 +398,7 @@ def backtest(
     publisher = Publisher(store, config, Clock(end), [SqliteDestination(store)], alerts)
     run_ids = []
     for formula_id in formula_ids:
-        spec = registry.get_spec(store, formula_id)
-        function = registry.resolve_function(spec.function)
+        spec, function = load_formula(store, formula_id)
         run_id = runs.create_run(
             store,
             spec,
@@ -402,7 +433,7 @@ def verify(
     results = []
     for run_id in run_ids:
         record = runs.get_run(store, run_id)
-        spec = registry.get_spec(store, record.formula_id)
-        function = registry.resolve_function(spec.function)
-        results.append(verify_run(store, config, run_id, function, spec))
+        spec, function = load_formula(store, record.formula_id)
+        run_config = config_for_run(config, record.policy)
+        results.append(verify_run(store, run_config, run_id, function, spec))
     return results

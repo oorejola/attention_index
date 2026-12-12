@@ -382,6 +382,14 @@ def test_same_ticks_under_two_run_ids_give_identical_values(store, config, tmp_p
     seed_two_days(store, OTHER_ARTIST, scale=3)
     feed = JsonlDestination(str(tmp_path))
     publisher, alerts = make_publisher(store, config, [feed])
+    # The runs table is what tells the feed which runs are not live, so the backtest and
+    # the shadow run are recorded there, as the app always does.
+    for run_id, mode in ((10, 'BACKTEST'), (11, 'SHADOW')):
+        store.conn.execute(
+            'INSERT INTO runs (run_id, formula_id, formula_hash, mode, created_at) '
+            "VALUES (?, 'ema_v1', 'h', ?, ?)",
+            (run_id, mode, to_iso(ticks[0])),
+        )
 
     # A backtest: every tick in one call, nothing sent to the feed.
     backtest = publisher.run_ticks(10, EMA_SPEC, EMA, ticks, write_feeds=False)

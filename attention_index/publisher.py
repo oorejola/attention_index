@@ -96,7 +96,10 @@ class Publisher:
                     )
                 )
             if write_feeds:
-                self.catch_up(run_id)
+                # Every live run, not only this one: a value that was committed just
+                # before a crash may belong to the run of a formula that has since been
+                # replaced, and it must still reach the feed, in value_id order.
+                self.catch_up()
         return result
 
     def _publish_one(

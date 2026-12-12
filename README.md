@@ -39,7 +39,7 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.12 is installed automaticall
 
 ```bash
 uv sync
-uv run pytest                                   # 173 tests, about 20 seconds
+uv run pytest                                   # 180 tests, about 20 seconds
 
 # Seven simulated days, three artists, with injected failures. About 25 seconds.
 uv run index run --fresh --days 7 --faults config/faults_demo.yaml \
@@ -181,6 +181,10 @@ tooling exists so that trade-off is measured, not argued.
 | A registered formula cannot be changed | `test_formula_registry.py` |
 | Promotion never touches published history | `test_e2e.py::test_promotion_switches_formula_without_touching_history` |
 
+An independent review of the finished code found seven defects in edge paths, such as a
+half-written feed line blocking a restart. Each is fixed and kept fixed by a test in
+`tests/test_review_findings.py`.
+
 ## What building it showed about the index itself
 
 These come from running the baseline definition, and would be the first things to raise
@@ -205,6 +209,8 @@ with whoever owns the formula.
   day, which covers three artists hourly but not ten.
 - **Corrections do not cascade.** Revising one tick of a smoothed formula does not recompute
   the later ticks that depended on it.
+- **An unexpected adapter error stops the loop.** Known failure types are handled per
+  source. An exception outside them is not caught, so it halts every source.
 - **Single process.** Job leases make a second worker safe in principle, but that is not
   tested.
 - **Real-time mode is untested.** The loop supports wall-clock time; every test runs on
@@ -225,5 +231,5 @@ attention_index/
   formulas.py registry.py runs.py metrics.py                              formulas, tracking
   engine.py publisher.py replay.py                                        publishing, replay
   app.py cli.py      wiring and the `index` command
-tests/               173 tests
+tests/               180 tests
 ```

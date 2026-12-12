@@ -164,18 +164,37 @@ class JsonlDestination(Destination):
     def _load_existing(self):
         if not posixpath.exists(self._ticks_path):
             return
-        with open(self._ticks_path) as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                record = json.loads(line)
+        complete_bytes = 0
+        broken = False
+        with open(self._ticks_path, 'rb') as handle:
+            for raw_line in handle:
+                try:
+                    if not raw_line.endswith(b'\n'):
+                        raise ValueError('line has no terminator')
+                    record = json.loads(raw_line.decode('utf-8'))
+                except ValueError:
+                    broken = True
+                    break
+                complete_bytes += len(raw_line)
                 self._remember(record)
+        if broken:
+            # The process died while appending. Only the last line can be affected, since
+            # every earlier write finished. Cut it off; the publisher's catch_up sends
+            # that value again from the database.
+            with open(self._ticks_path, 'r+b') as handle:
+                handle.truncate(complete_bytes)
 
     def _remember(self, record: dict):
         value_id = record['value_id']
         if value_id is not None and value_id > self._last_value_id:
             self._last_value_id = value_id
+        # latest.json holds the newest tick per artist. A revision of an older tick goes
+        # into ticks.jsonl but must not displace a newer tick here.
+        current = self._latest.get(record['artist'])
+        if current is not None:
+            current_key = (current['tick_at'], current['revision'])
+            if (record['tick_at'], record['revision']) < current_key:
+                return
         self._latest[record['artist']] = record
 
     def write(self, tick: IndexTick) -> IndexTick:
