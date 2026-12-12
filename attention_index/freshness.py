@@ -124,6 +124,10 @@ def _live_run_id(store: Store) -> int | None:
         "SELECT run_id FROM runs WHERE mode = 'LIVE' ORDER BY run_id DESC LIMIT 1"
     ).fetchone()
     if row is None:
+        row = store.conn.execute(
+            'SELECT run_id FROM runs ORDER BY run_id DESC LIMIT 1'
+        ).fetchone()
+    if row is None:
         return None
     return row[0]
 

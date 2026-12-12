@@ -328,37 +328,7 @@ class _SteppingClock(Clock):
 # The whole pipeline with a stream source and the fast value switched on. The other
 # three sources are replaced by the synthetic ones, so no network is used.
 def test_stream_source_and_indicative_value_end_to_end(tmp_path, monkeypatch):
-    config = load_config('config/live', 'sources_stream.yaml')
-    synthetic = load_config('config')
-    sources = [config.source('bluesky')]
-    for source in synthetic.sources:
-        if source.source_id != 'reddit':
-            sources.append(source)
-    config = config._replace(artists=_with_ids(synthetic, config), sources=tuple(sources))
-
-    reader = _ScriptedReader()
-    seeder = _Seeder({})
-
-    def build(source, artists, seed, store, clock, alerts):
-        return _LiveFed(source, artists, seed, store, clock, alerts, reader, seeder)
-
-    monkeypatch.setattr('attention_index.collector.load_stream', build)
-    formulas = posixpath.join(str(tmp_path), 'formulas')
-    _write_formula(formulas)
-    store = Store(posixpath.join(str(tmp_path), 'live.db'))
-    start = utc(2026, 12, 1, 9, 7, 30)
-    feed = posixpath.join(str(tmp_path), 'feed')
-    app.run_live(
-        store,
-        config,
-        0.5,
-        'stream_test',
-        LogAlerts(),
-        formulas,
-        feed_dir=feed,
-        clock=_SteppingClock(start, 1),
-        sleep_seconds=0.0,
-    )
+    store, feed, reader, config = _run_end_to_end(tmp_path, monkeypatch, None)
     assert reader.started
     by_mode = dict(
         store.conn.execute(
@@ -385,14 +355,108 @@ def test_stream_source_and_indicative_value_end_to_end(tmp_path, monkeypatch):
     store.close()
 
 
+# The stream delivers nothing from 09:12 to 09:16. Values in that gap are flagged as
+# carried, never shown as fresh, and the count is right again afterwards.
+def test_stream_outage_is_flagged_and_recovers_without_double_counting(
+    tmp_path, monkeypatch
+):
+    gap = (utc(2026, 12, 1, 9, 12, 0), utc(2026, 12, 1, 9, 16, 0))
+    store, _, _, config = _run_end_to_end(tmp_path, monkeypatch, gap)
+    rows = store.conn.execute(
+        'SELECT v.tick_at, v.status, v.flags_json FROM index_values v JOIN runs r '
+        "ON r.run_id = v.run_id WHERE r.mode = 'INDICATIVE' AND v.artist = 'bad_bunny' "
+        'ORDER BY v.tick_at'
+    ).fetchall()
+    statuses = {}
+    for tick_at, status, flags in rows:
+        statuses[tick_at[11:16]] = (status, flags)
+    assert statuses['09:11'][0] == 'OK'
+    assert statuses['09:12'][0] == 'OK'
+    # More than 90 seconds without stream data: carried, and the flag names the input.
+    assert statuses['09:14'][0] == 'CARRIED'
+    assert 'bluesky_posts' in statuses['09:14'][1]
+    assert statuses['09:16'][0] == 'CARRIED'
+    assert statuses['09:17'][0] == 'OK'
+    # The official 09:15 tick fell inside the gap and says so too.
+    official = store.conn.execute(
+        'SELECT v.status FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+        "WHERE r.mode = 'LIVE' AND v.artist = 'bad_bunny' AND v.tick_at = ?",
+        ('2026-12-01T09:15:00Z',),
+    ).fetchone()[0]
+    assert official == 'CARRIED'
+
+    # One post per emit was created, also during the gap; after recovery the stream
+    # replays them, and each is counted exactly once.
+    last = store.conn.execute(
+        "SELECT value FROM observations WHERE artist = 'bad_bunny' AND "
+        "metric = 'bluesky_posts' AND status = 'OK' ORDER BY obs_id DESC LIMIT 1"
+    ).fetchone()[0]
+    emits = store.conn.execute(
+        "SELECT COUNT(*) FROM observations WHERE artist = 'bad_bunny' AND "
+        "metric = 'bluesky_posts'"
+    ).fetchone()[0]
+    assert last == emits
+    for result in app.verify(store, config):
+        assert result.replay_mismatches == 0
+    store.close()
+
+
+def _run_end_to_end(tmp_path, monkeypatch, gap):
+    config = load_config('config/live', 'sources_stream.yaml')
+    synthetic = load_config('config')
+    sources = [config.source('bluesky')]
+    for source in synthetic.sources:
+        if source.source_id != 'reddit':
+            sources.append(source)
+    config = config._replace(artists=_with_ids(synthetic, config), sources=tuple(sources))
+
+    reader = _ScriptedReader()
+    seeder = _Seeder({})
+
+    def build(source, artists, seed, store, clock, alerts):
+        stream = _LiveFed(source, artists, seed, store, clock, alerts, reader, seeder)
+        stream.gap = gap
+        return stream
+
+    monkeypatch.setattr('attention_index.collector.load_stream', build)
+    formulas = posixpath.join(str(tmp_path), 'formulas')
+    _write_formula(formulas)
+    store = Store(posixpath.join(str(tmp_path), 'live.db'))
+    start = utc(2026, 12, 1, 9, 7, 30)
+    feed = posixpath.join(str(tmp_path), 'feed')
+    app.run_live(
+        store,
+        config,
+        0.5,
+        'stream_test',
+        LogAlerts(),
+        formulas,
+        feed_dir=feed,
+        clock=_SteppingClock(start, 1),
+        sleep_seconds=0.0,
+    )
+    return store, feed, reader, config
+
+
 # Keeps the scripted stream current: each emit first advances the stream's clock.
+# During `gap` nothing is delivered; afterwards the missed posts arrive, together with
+# a repeat of the last post seen before the gap, as a resumed stream does.
 class _LiveFed(BlueskyStream):
+    gap = None
+    _missed = ()
+    _last = None
+
     def _emit(self, scheduled_time):
-        self.reader.feed(
-            [_post('bad_bunny', to_iso(scheduled_time), scheduled_time)],
-            1,
-            scheduled_time,
-        )
+        post = _post('bad_bunny', to_iso(scheduled_time), scheduled_time)
+        if self.gap is not None and self.gap[0] <= scheduled_time < self.gap[1]:
+            self._missed = (*self._missed, post)
+        else:
+            posts = [*self._missed, post]
+            if self._missed:
+                posts.insert(0, self._last)
+            self._missed = ()
+            self._last = post
+            self.reader.feed(posts, 1, scheduled_time)
         super()._emit(scheduled_time)
 
 
