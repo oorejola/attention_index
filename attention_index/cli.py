@@ -34,7 +34,7 @@ _PROFILES = {
         'config': 'config',
         'sources': 'sources.yaml',
         'formulas': 'formulas',
-        'formula': 'prompt_v1',
+        'formula': 'baseline_v1',
         'db': 'out/index.db',
         'feed': 'published',
     },
@@ -75,7 +75,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     run = commands.add_parser('run', help='Run the pipeline on simulated time')
     run.add_argument('--start', default=_DEFAULT_START)
     run.add_argument('--days', type=float, default=7.0)
-    run.add_argument('--formula', default='prompt_v1', help='Initial live formula')
+    run.add_argument('--formula', default='baseline_v1', help='Initial live formula')
     run.add_argument('--shadow', action='append', default=[], help='Shadow formula id')
     run.add_argument('--faults', help='Fault plan YAML')
     run.add_argument('--feed', help='Feed output directory')
@@ -216,7 +216,8 @@ def _run(args, config) -> int:
         fault_plan=fault_plan,
     )
     counts = store.conn.execute(
-        'SELECT v.status, COUNT(*) FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+        'SELECT v.status, COUNT(*) FROM index_values v JOIN runs r ON r.run_id = '
+        'v.run_id '
         "WHERE r.mode = 'LIVE' GROUP BY v.status ORDER BY v.status"
     ).fetchall()
     jobs = store.conn.execute(
@@ -224,7 +225,8 @@ def _run(args, config) -> int:
     ).fetchall()
     print(f'simulated {to_iso(summary.start)} to {to_iso(summary.end)} (synthetic data)')
     print(
-        f'live runs: {list(summary.live_run_ids)}  shadow runs: {list(summary.shadow_run_ids)}'
+        f'live runs: {list(summary.live_run_ids)}  shadow runs: '
+        f'{list(summary.shadow_run_ids)}'
     )
     print(f'jobs by status: {dict(jobs)}')
     print(f'live ticks by status: {dict(counts)}')
@@ -521,6 +523,16 @@ def _up(args, config) -> int:
         clock_origin = from_iso(_DEFAULT_START)
         if args.start is not None:
             clock_origin = from_iso(args.start)
+    latest = store.conn.execute('SELECT MAX(available_at) FROM observations').fetchone()[
+        0
+    ]
+    if latest is not None and from_iso(latest) > clock_origin:
+        print(
+            f'{args.db} holds data up to {latest}, later than this run would start. '
+            'Pass --fresh or use another --db.'
+        )
+        store.close()
+        return 2
     save_clock(store, args.speed, real_origin, clock_origin)
     clock = open_clock(store)
     start = clock.wall_time()
@@ -564,7 +576,8 @@ def _status(args, config) -> int:
 
 def _print_live_summary(store: Store):
     counts = store.conn.execute(
-        'SELECT v.status, COUNT(*) FROM index_values v JOIN runs r ON r.run_id = v.run_id '
+        'SELECT v.status, COUNT(*) FROM index_values v JOIN runs r ON r.run_id = '
+        'v.run_id '
         "WHERE r.mode = 'LIVE' GROUP BY v.status ORDER BY v.status"
     ).fetchall()
     jobs = store.conn.execute(
@@ -575,7 +588,8 @@ def _print_live_summary(store: Store):
     rows = store.conn.execute(
         'SELECT v.artist, v.tick_at, v.value, v.status, v.flags_json FROM index_values v '
         "JOIN runs r ON r.run_id = v.run_id WHERE r.mode = 'LIVE' AND v.tick_at = "
-        '(SELECT MAX(v2.tick_at) FROM index_values v2 JOIN runs r2 ON r2.run_id = v2.run_id '
+        '(SELECT MAX(v2.tick_at) FROM index_values v2 JOIN runs r2 ON r2.run_id = '
+        'v2.run_id '
         "WHERE r2.mode = 'LIVE') ORDER BY v.artist"
     ).fetchall()
     for artist, tick_at, value, status, flags in rows:

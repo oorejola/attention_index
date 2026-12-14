@@ -205,9 +205,7 @@ def replay_value(
 # confirms it selects exactly the recorded observations: the same obs_id for every
 # recorded input, and still nothing for every metric recorded as MISSING. This is the
 # proof that data which arrived later has not leaked into the past.
-#
-# config is not needed for this: the metrics to check are the ones the row recorded.
-def check_snapshot(store: Store, config: Config, value_id: int) -> bool:
+def check_snapshot(store: Store, value_id: int) -> bool:
     tick = read_tick(store, value_id)
     recorded = {}
     for flag in tick.flags:
@@ -264,7 +262,7 @@ def verify_run(
             )
         if _is_superseded(store, value_id):
             continue
-        if not check_snapshot(store, config, value_id):
+        if not check_snapshot(store, value_id):
             snapshot_mismatches += 1
             mismatches.append(
                 Mismatch(

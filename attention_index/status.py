@@ -1,6 +1,7 @@
 import datetime
 
 from attention_index.coordination import (
+    COLLECTOR,
     is_alive,
     list_leases,
     list_processes,
@@ -11,7 +12,7 @@ from attention_index.runtime import Clock
 from attention_index.store import Store
 from attention_index.util.timeutil import from_iso, to_iso
 
-_RECENT_TICKS = 40
+_RECENT_VALUES = 40
 _RECENT_ALERTS = 5
 
 
@@ -34,9 +35,12 @@ def _process_lines(store: Store, clock: Clock, now: datetime.datetime) -> list[s
             state = 'stopped'
         elif is_alive(info, now, timing):
             state = 'alive'
+        watermark = None
+        if info.role == COLLECTOR:
+            watermark = info.watermark
         lines.append(
             f'  {info.name:<14} {info.role:<10} {info.pid:>7} {state:<8} '
-            f'{_age(now, info.heartbeat_at):>10} {_age(now, info.watermark):>10}'
+            f'{_age(now, info.heartbeat_at):>10} {_age(now, watermark):>10}'
         )
     return lines
 
@@ -110,14 +114,13 @@ def _tick_lines(store: Store) -> list[str]:
             shown = f'{value:.2f}'
         lines.append(f'  {artist:<15} {tick_at}  {shown:>9}  {status}')
 
-    # How long after its tick time each recent official value was published. This is the
-    # price of waiting for the collectors' watermarks.
+    # How long after its tick time each recent value went out: the cost of the watermark.
     delays = []
     recent = store.conn.execute(
         'SELECT v.tick_at, v.published_at FROM index_values v JOIN runs r '
         "ON r.run_id = v.run_id WHERE r.mode = 'LIVE' AND v.revision = 0 "
         'ORDER BY v.value_id DESC LIMIT ?',
-        (_RECENT_TICKS,),
+        (_RECENT_VALUES,),
     ).fetchall()
     for tick_at, published_at in recent:
         delays.append((from_iso(published_at) - from_iso(tick_at)).total_seconds())
@@ -142,7 +145,7 @@ def _alert_lines(store: Store) -> list[str]:
     return lines
 
 
-# A read-only picture of a deployment, taken from the database alone.
+# A picture of a deployment, taken from the database alone.
 def format_status(store: Store, clock: Clock) -> str:
     now = clock.wall_time()
     kind = 'real time'

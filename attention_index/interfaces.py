@@ -56,25 +56,21 @@ class FetchResult(typing.NamedTuple):
     # What was asked, and the raw answer. Both are stored for replay and investigation.
     request: dict
     payload: dict
-    # Time the fetch took. Synthetic adapters set this to simulate latency and late
-    # arrivals. Live adapters set it to the measured duration of their calls.
+    # Time the fetch took: modelled by synthetic adapters, measured by live ones.
     latency: datetime.timedelta
     detail: str | None
-    # The moment the measurement describes, when that is not the time of the fetch. A
-    # daily series that is a day behind sets this to the end of the day it covers, so
-    # the age of the input is measured from the data and not from the collection.
+    # The moment the measurement describes, when that is not the fetch time: a daily
+    # series a day behind is aged from its data, not from its collection.
     window_end: datetime.datetime | None = None
 
 
-# Passed to an adapter so that every API call is checked against the rate limit and the
-# daily quota before it is made. acquire raises RateLimited or QuotaExhausted.
+# Checks every API call against the rate limit and quota before it is made.
 class CallGate(typing.Protocol):
     def acquire(self, kind: str): ...
 
 
-# One instance per source. Constructed as cls(source_config, artists, seed).
-# fetch may call the API several times (paging). It calls gate.acquire before each call.
-# If paging stops early it returns PARTIAL with the pages it has, rather than raising.
+# One instance per source, constructed as cls(source_config, artists, seed). fetch
+# calls gate.acquire before each API call and returns PARTIAL if paging stops early.
 class SourceAdapter(typing.Protocol):
     def fetch(
         self,
@@ -86,11 +82,9 @@ class SourceAdapter(typing.Protocol):
 
 # ---- Formulas --------------------------------------------------------------------------
 
-# compute(snapshot, prev_state, params) -> FormulaResult
-#
-# A formula is a pure function. It must not fetch data, read a clock, use randomness or
-# write to storage. The current time is snapshot.as_of. Memory is passed in as prev_state
-# (an empty dict on the first tick) and returned as FormulaResult.state.
+# compute(snapshot, prev_state, params) -> FormulaResult. A pure function: no data
+# fetching, clock, randomness or storage. Memory goes in as prev_state and comes
+# back as FormulaResult.state.
 ComputeFn = typing.Callable[[Snapshot, dict, dict], FormulaResult]
 
 # required_metrics(params) -> the metric names the formula needs in the snapshot.

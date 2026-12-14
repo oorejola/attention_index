@@ -107,7 +107,6 @@ class Bluesky:
             client = HttpClient()
         self._source = source
         self._artists = artists
-        self._seed = seed
         self._client = client
         self._page_size = int(source.options.get('page_size', _DEFAULT_PAGE_SIZE))
         self._max_pages = int(source.options.get('max_pages', _DEFAULT_MAX_PAGES))

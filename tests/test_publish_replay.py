@@ -53,7 +53,7 @@ def test_every_tick_of_a_two_day_series_replays_exactly(store, config, spec, fun
             assert result.replayed_value == tick.value
             assert result.replayed_status == tick.status
             assert result.replayed_flags == tick.flags
-        assert check_snapshot(store, config, tick.value_id)
+        assert check_snapshot(store, tick.value_id)
     # The series exercises every status, so the halted and not-ready paths are covered.
     for status in TickStatus:
         assert counts[status] > 0
@@ -170,7 +170,7 @@ def test_replay_still_matches_after_an_earlier_tick_is_revised(store, config):
 
     # The superseded original no longer matches today's snapshot. That is expected and
     # is not counted: the current revision is the one that must match.
-    assert not check_snapshot(store, config, middle.value_id)
+    assert not check_snapshot(store, middle.value_id)
     verified = verify_run(store, config, 1, EMA, EMA_SPEC)
     assert verified.values_checked == 10
     assert verified.mismatches == ()
@@ -180,17 +180,17 @@ def test_check_snapshot_detects_data_backdated_into_a_published_tick(store, conf
     add_fresh_inputs(store, ARTIST, T - minutes(15))
     publisher, _ = make_publisher(store, config)
     ticks = publisher.publish_tick(1, LOG_SPEC, WEIGHTED_LOG, T)
-    assert check_snapshot(store, config, ticks[0].value_id)
-    assert check_snapshot(store, config, ticks[1].value_id)
+    assert check_snapshot(store, ticks[0].value_id)
+    assert check_snapshot(store, ticks[1].value_id)
 
     # Rows written later that claim to have been available before T.
     add_observation(store, ARTIST, 'reddit_posts', 77, T - minutes(3))
     add_observation(store, OTHER_ARTIST, 'spotify_followers', 5, T - minutes(10))
 
-    assert not check_snapshot(store, config, ticks[0].value_id)
+    assert not check_snapshot(store, ticks[0].value_id)
     # A metric recorded as MISSING must still be missing.
-    assert not check_snapshot(store, config, ticks[1].value_id)
-    assert check_snapshot(store, config, ticks[2].value_id)
+    assert not check_snapshot(store, ticks[1].value_id)
+    assert check_snapshot(store, ticks[2].value_id)
     # The values themselves still replay: lineage is unaffected by the new rows.
     verified = verify_run(store, config, 1, WEIGHTED_LOG, LOG_SPEC)
     assert verified.values_checked == 3

@@ -158,10 +158,6 @@ class FaultyAdapter:
         # fault position -> the last (artist, now) an unconfirmed zero was applied to.
         self._zeroed = {}
 
-    @property
-    def inner(self) -> SourceAdapter:
-        return self._inner
-
     def _raise_before_fetch(self, fault: Fault, now: datetime.datetime):
         if fault.kind == 'timeout':
             raise TransientError('timeout (injected)')

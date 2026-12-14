@@ -25,8 +25,7 @@ from tests.test_publish_support import (
     minutes,
 )
 
-# Each test here reproduces a defect found in an independent review. All are fixed, and
-# these tests keep them fixed.
+# Edge paths that are easy to get wrong: each test pins the correct behaviour.
 
 T = utc(2026, 12, 1, 12, 0)
 RUN = 1
@@ -77,10 +76,8 @@ def _worker_with_reddit_adapter(store, config, clock, adapter) -> Worker:
     return Worker(store, config, clock, LogAlerts(), adapters, gates, SourceStates(store))
 
 
-# worker.py, Worker._complete: the re-fetch is checked for suspicious zeros on its own,
-# not against the zeros of the first response. A zero that appears only in the re-fetch
-# was read once, yet it is stored as OK with the note 'confirmed by a re-fetch'.
-def test_zero_that_appears_only_in_the_re_fetch_is_stored_as_confirmed(store, config):
+# A suspicious zero counts as confirmed only if both fetches show it for the same metric.
+def test_zero_seen_in_only_one_of_two_fetches_is_not_believed(store, config):
     artist = 'charli_xcx'
     for metric in ('reddit_posts', 'reddit_upvotes', 'reddit_comments'):
         add_observation(store, artist, metric, 500, T - minutes(15), source='reddit')
@@ -104,11 +101,8 @@ def test_zero_that_appears_only_in_the_re_fetch_is_stored_as_confirmed(store, co
         assert not (status == 'OK' and value == 0.0), f'{metric}: {detail}'
 
 
-# worker.py, Worker._complete: available_at is the fetch time plus the latency of the
-# last response only. When a suspicious zero is fetched again, the time the first
-# response took is dropped, so the row claims to have been available before both
-# fetches could have finished, and a tick that falls in between uses it.
-def test_re_fetched_observation_is_available_before_both_fetches_finished(store, config):
+# When a value is fetched twice, the row is available after both fetches, not one.
+def test_re_fetched_observation_is_available_only_after_both_fetches(store, config):
     artist = 'charli_xcx'
     slot = utc(2026, 12, 1, 12, 12)
     tick = utc(2026, 12, 1, 12, 15)
@@ -131,9 +125,8 @@ def test_re_fetched_observation_is_available_before_both_fetches_finished(store,
     assert seen.obs_id == previous['reddit_posts'].obs_id
 
 
-# destination.py, JsonlDestination._remember: latest.json takes whatever record was
-# written last. A revision of an old tick replaces the newest value of that artist.
-def test_revision_of_an_old_tick_replaces_the_newest_value_in_latest_json(
+# latest.json holds the newest tick of each artist, even after an older one is revised.
+def test_revision_of_an_old_tick_does_not_replace_the_newest_value_in_latest_json(
     store, config, tmp_path
 ):
     add_fresh_inputs(store, ARTIST, T)
@@ -158,10 +151,9 @@ def test_revision_of_an_old_tick_replaces_the_newest_value_in_latest_json(
     assert latest[ARTIST]['tick_at'] != to_iso(T)
 
 
-# publisher.py, Publisher.catch_up: run_ticks only ever catches up its own run, and the
-# feed's high-water mark is one value_id for all runs. Rows of the previous live run that
-# missed the feed are skipped for good once the new live run has written.
-def test_crash_before_a_promotion_leaves_a_permanent_hole_in_the_feed(
+# A value stored just before a crash still reaches the feed when the next tick belongs
+# to a newly promoted formula's run.
+def test_value_stored_before_a_crash_reaches_the_feed_after_a_promotion(
     store, config, tmp_path
 ):
     add_fresh_inputs(store, ARTIST, T)
@@ -184,11 +176,8 @@ def test_crash_before_a_promotion_leaves_a_permanent_hole_in_the_feed(
     assert value_ids == [1, 2, 3, 4, 5, 6]
 
 
-# destination.py, JsonlDestination._load_existing: a process that dies while appending
-# leaves half a line at the end of ticks.jsonl. The feed then cannot be opened at all.
-def test_half_written_feed_line_stops_the_publisher_from_restarting(
-    store, config, tmp_path
-):
+# A process that dies while appending leaves half a line; the feed must still open.
+def test_publisher_restarts_over_a_half_written_feed_line(store, config, tmp_path):
     add_fresh_inputs(store, ARTIST, T)
     add_fresh_inputs(store, ARTIST, T + minutes(15))
     directory = str(tmp_path)
@@ -220,14 +209,9 @@ def _doubled(snapshot, prev_state, params) -> FormulaResult:
     return FormulaResult(2.0 * result.value, result.components, result.state)
 
 
-# app.py, backtest (also App._run_for, _level_jump and Publisher.revise): a registered
-# spec is paired with whatever code its dotted path resolves to today. Only register()
-# compares code_version. After a code change with the required version bump, values of
-# the old formula id are computed by the new code and stored under the old hash.
-def test_registered_formula_runs_changed_code_under_its_old_hash(
-    store, config, monkeypatch
-):
-    spec = registry.load_spec('formulas/prompt_v1.yaml')
+# Changed code is refused under an old formula id wherever a stored spec is loaded.
+def test_changed_code_cannot_run_under_an_old_formula_version(store, config, monkeypatch):
+    spec = registry.load_spec('formulas/baseline_v1.yaml')
     registry.register(store, spec, T, live=True, config=config)
     add_fresh_inputs(store, ARTIST, T)
     changed = FormulaFunction(
@@ -237,16 +221,13 @@ def test_registered_formula_runs_changed_code_under_its_old_hash(
 
     # The stored spec says code_version 1 and the code is at 2: this must be refused.
     with pytest.raises(registry.FormulaError):
-        app.backtest(store, config, ['prompt_v1'], T, T + minutes(15), LogAlerts())
+        app.backtest(store, config, ['baseline_v1'], T, T + minutes(15), LogAlerts())
 
 
-# app.py, find_or_create_run: a live run is found by formula id and hash alone. After a
-# change of the staleness thresholds the run carries on, and its stored policy no longer
-# describes the ticks written to it, so replay cannot know which thresholds applied.
-def test_run_continues_under_changed_thresholds_with_the_old_policy_recorded(
-    store, config
-):
-    spec = registry.load_spec('formulas/prompt_v1.yaml')
+# A run records the age thresholds its values were made with, so a change of thresholds
+# starts a new run.
+def test_changed_thresholds_start_a_new_run(store, config):
+    spec = registry.load_spec('formulas/baseline_v1.yaml')
     registry.register(store, spec, T, live=True, config=config)
     first = app.find_or_create_run(store, config, spec, RunMode.LIVE, T, T)
 

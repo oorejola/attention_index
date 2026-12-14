@@ -6,7 +6,7 @@ from attention_index.alerts import Alerts
 from attention_index.config import Config
 from attention_index.faults import FaultPlan
 from attention_index.interfaces import CallGate
-from attention_index.models import JobStatus
+from attention_index.models import USABLE_STATUSES, JobStatus
 from attention_index.ratelimit import OpenGate, SourceGate, SourceStates
 from attention_index.runtime import Clock, Runtime
 from attention_index.scheduler import JobPlanner, create_job, slots_between
@@ -124,11 +124,12 @@ def build_collector(
     return Collector(config, clock, planner, worker, states, gates, tuple(streams))
 
 
-# Writes observations for every slot with start <= slot < end that has no job yet, and
-# returns how many slots it wrote. The data comes from the same adapters and goes through
-# the same observation-writing path as live collection. Since nobody watched these values
-# arrive, available_at is the stated lag after window_end and the rows are marked as
-# estimated. Running it again, or over slots that were collected live, changes nothing.
+# Writes observations for every past slot in [start, end) that has no job yet. Nobody
+# watched these values arrive, so available_at is a stated lag after the slot and the
+# rows are marked as estimated. Only synthetic sources can answer for a past time.
+_SYNTHETIC_ADAPTERS = 'attention_index.adapters.synthetic.'
+
+
 def backfill(
     store: Store,
     config: Config,
@@ -142,6 +143,8 @@ def backfill(
     for source in config.sources:
         if source.mode == 'stream':
             continue
+        if not source.adapter.startswith(_SYNTHETIC_ADAPTERS):
+            raise ValueError(f'{source.source_id}: a live source cannot be backfilled')
         adapter = load_adapter(source, config.artists, config.seed)
         for artist_index, artist in enumerate(config.artists):
             for slot in slots_between(source, artist_index, start, end):
@@ -152,11 +155,11 @@ def backfill(
     for slot, source_id, artist_id, adapter in slots:
         source = config.source(source_id)
         available_at = slot + lag
+        result = adapter.fetch(artist_id, slot, gate)
         with store.transaction():
             job_id = create_job(store, source, artist_id, slot, available_at)
             if job_id is None:
                 continue
-            result = adapter.fetch(artist_id, slot, gate)
             raw_id = store.insert_raw_response(
                 job_id, source_id, artist_id, 1, slot, result.request, result.payload
             )
@@ -174,7 +177,7 @@ def backfill(
                 ['backfilled'],
             )
             error = None
-            if status.value not in ('OK', 'TRUNCATED'):
+            if status not in USABLE_STATUSES:
                 error = f'{status.value}: {detail}'
             store.conn.execute(
                 'UPDATE jobs SET status = ?, attempts = 1, last_error = ?, '

@@ -32,7 +32,6 @@ class Deezer:
             client = HttpClient()
         self._source = source
         self._artists = artists
-        self._seed = seed
         self._client = client
 
     def metrics_from_payload(self, payload: dict) -> dict[str, int]:
@@ -64,7 +63,7 @@ class Deezer:
                 code = error.get('code')
                 message = error.get('message')
                 error_type = error.get('type')
-            if code == _QUOTA_ERROR_CODE and not isinstance(code, bool):
+            if code == _QUOTA_ERROR_CODE:
                 raise RateLimited(_QUOTA_RETRY_SECONDS)
             detail = f'deezer error code {code} ({error_type}): {message}'
             return invalid_result(request, response.text(), detail, elapsed)

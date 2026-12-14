@@ -36,7 +36,7 @@ def insert_value(
 
 
 def test_run_record_round_trips(store):
-    spec = load_spec('formulas/prompt_v1.yaml')
+    spec = load_spec('formulas/baseline_v1.yaml')
     end = T0 + datetime.timedelta(days=1)
     policy = {'carry_forward': True, 'halt_after_seconds': {'reddit': 3600}}
     run_id = runs.create_run(
@@ -44,7 +44,7 @@ def test_run_record_round_trips(store):
     )
     record = runs.get_run(store, run_id)
     assert record == runs.RunRecord(
-        run_id, 'prompt_v1', spec.formula_hash, RunMode.BACKTEST, T0, end, None, None,
+        run_id, 'baseline_v1', spec.formula_hash, RunMode.BACKTEST, T0, end, None, None,
         policy, 'abc123', T0, None,
     )  # fmt: skip
 
@@ -57,7 +57,7 @@ def test_run_record_round_trips(store):
 
 
 def test_run_with_defaults_and_parent(store):
-    spec = load_spec('formulas/prompt_v1.yaml')
+    spec = load_spec('formulas/baseline_v1.yaml')
     live_id = runs.create_run(store, spec, RunMode.LIVE, T0)
     shadow_id = runs.create_run(store, spec, RunMode.SHADOW, T0, parent_run_id=live_id)
     live = runs.get_run(store, live_id)
@@ -76,8 +76,8 @@ def test_missing_run_raises(store):
 
 
 def test_list_runs_filters(store):
-    v1 = load_spec('formulas/prompt_v1.yaml')
-    v2 = load_spec('formulas/prompt_weights_v2.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
+    v2 = load_spec('formulas/baseline_weights_v2.yaml')
     first = runs.create_run(store, v1, RunMode.LIVE, T0)
     second = runs.create_run(store, v2, RunMode.SHADOW, T0)
     third = runs.create_run(store, v2, RunMode.BACKTEST, T0)
@@ -89,9 +89,9 @@ def test_list_runs_filters(store):
         return result
 
     assert ids(runs.list_runs(store)) == [first, second, third]
-    assert ids(runs.list_runs(store, formula_id='prompt_weights_v2')) == [second, third]
+    assert ids(runs.list_runs(store, formula_id='baseline_weights_v2')) == [second, third]
     assert ids(runs.list_runs(store, mode=RunMode.SHADOW)) == [second]
-    assert ids(runs.list_runs(store, 'prompt_v1', RunMode.BACKTEST)) == []
+    assert ids(runs.list_runs(store, 'baseline_v1', RunMode.BACKTEST)) == []
 
 
 def _fill(store, order):

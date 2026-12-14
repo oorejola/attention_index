@@ -1,7 +1,7 @@
 # Architecture in detail
 
-This document walks through the whole pipeline, one diagram per part, and states what is
-passed between parts and in which format.
+The whole pipeline, one diagram per part, with what is passed between parts and in
+which format. Sections 1 to 9 describe the pipeline as one process; section 10 splits it.
 
 ## 0. Formats at a glance
 
@@ -28,7 +28,7 @@ flowchart TD
     CFG["config/*.yaml<br/>artists, sources"] -- "YAML → Config record" --> APP
     FY["formulas/*.yaml"] -- "YAML → FormulaSpec record" --> REG
 
-    subgraph PROC["One Python process, one event loop (section 9)"]
+    subgraph PROC["One process here (section 9); separate processes in section 10"]
         APP["app.py<br/>wires everything"]
 
         subgraph COL["Collection (sections 2, 3)"]
@@ -410,7 +410,7 @@ A formula is a pure function in code plus a YAML file of parameters.
 
 ```mermaid
 flowchart TD
-    Y["formulas/prompt_ema_v1.yaml<br/>id, function path, params, parent"] -- "YAML" --> L["load + validate"]
+    Y["formulas/baseline_ema_v1.yaml<br/>id, function path, params, parent"] -- "YAML" --> L["load + validate"]
     C["formulas.py<br/>pure function + code_version"] --> L
     PIN["formula_pins.json<br/>hash of each function's source"] -. "refuses code that changed<br/>without a new code_version" .-> L
     L --> H["formula_hash = sha256 of<br/>canonical JSON {function, code_version, params}"]

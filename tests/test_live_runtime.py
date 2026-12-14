@@ -27,7 +27,8 @@ class _SteppingClock(Clock):
 def _live_rows(store: Store) -> list:
     return store.conn.execute(
         'SELECT v.artist, v.tick_at, v.status, v.value FROM index_values v '
-        "JOIN runs r ON r.run_id = v.run_id WHERE r.mode = 'LIVE' ORDER BY v.tick_at, v.artist"
+        "JOIN runs r ON r.run_id = v.run_id WHERE r.mode = 'LIVE' ORDER BY "
+        'v.tick_at, v.artist'
     ).fetchall()
 
 
@@ -40,11 +41,11 @@ def test_live_mode_collects_at_start_and_publishes_on_schedule(tmp_path):
         store,
         config,
         1.0,
-        'prompt_v1',
+        'baseline_v1',
         LogAlerts(),
         'formulas',
         feed_dir=posixpath.join(str(tmp_path), 'feed'),
-        clock=_SteppingClock(START, 20),
+        clock=_SteppingClock(START, 5),
         sleep_seconds=0.0,
     )
     rows = _live_rows(store)
@@ -78,7 +79,7 @@ def test_once_collects_everything_and_publishes_a_single_tick(tmp_path):
         store,
         config,
         1.0,
-        'prompt_v1',
+        'baseline_v1',
         LogAlerts(),
         'formulas',
         once=True,
@@ -110,10 +111,10 @@ def test_unexpected_adapter_error_fails_one_job_and_not_the_loop(tmp_path, monke
         store,
         config,
         1.0,
-        'prompt_v1',
+        'baseline_v1',
         alerts,
         'formulas',
-        clock=_SteppingClock(START, 20),
+        clock=_SteppingClock(START, 5),
         sleep_seconds=0.0,
     )
     # The other sources kept collecting, and the index reported the gap instead of dying.

@@ -109,7 +109,6 @@ class YouTubeRss:
             client = HttpClient()
         self._source = source
         self._artists = artists
-        self._seed = seed
         self._client = client
 
     @property

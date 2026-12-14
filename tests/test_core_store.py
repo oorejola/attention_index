@@ -13,7 +13,7 @@ T = utc(2026, 12, 1, 12, 0)
 def _tick(obs_id: int, value: float | None = 123.5, status=TickStatus.OK) -> IndexTick:
     inputs = (TickInput('reddit_posts', obs_id, 10.0, ObsStatus.OK, 180, False),)
     return IndexTick(
-        None, 1, 'a', T, 0, None, 'prompt_v1', 'hash', value, status,
+        None, 1, 'a', T, 0, None, 'baseline_v1', 'hash', value, status,
         {'reddit_posts': 71.9}, {}, inputs, (), T,
     )  # fmt: skip
 

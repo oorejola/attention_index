@@ -140,7 +140,8 @@ class SyntheticYouTube:
             comments = int(views * (0.002 + 0.008 * item.ratio_b))
             published = to_iso(datetime.datetime.fromtimestamp(item.created, tz=UTC))
             rows.append([item.item_id, published, views, likes, comments])
-        # The search is ordered by view count, so a capped result keeps the largest videos.
+        # The search is ordered by view count, so a capped result keeps the largest
+        # videos.
         rows.sort(key=_video_sort_key)
         return rows
 

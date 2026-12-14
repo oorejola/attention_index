@@ -17,19 +17,19 @@ PUBLISHER_LEASE = 'publisher'
 _CLOCK_SETTING = 'clock'
 
 
-# Everything several processes need in order to share one database safely lives here:
+# What several processes need in order to share one database safely, all of it rows in
+# that database:
 #
 #   Heartbeat  each process says it is alive, and a collector also states its watermark
 #   watermark  how the publisher knows that everything before a tick has been written
 #   Lease      a named, expiring claim, for work that exactly one process may do
 #
-# All of it is rows in the database, so it needs no other service. All times come from
-# the injected Clock, read inside the write transaction (Clock.stamp), which makes the
-# database's single write lock the one ordering every process agrees on.
+# Times are read from the injected Clock inside the write transaction (Clock.stamp), so
+# the database's single write lock is the one ordering every process agrees on.
 
 
-# Intervals in clock seconds. An accelerated clock stretches them by its speed, so they
-# stay the same length in real time, which is what process liveness is about.
+# Intervals in clock seconds, scaled by the clock's speed so that an accelerated run
+# keeps roughly the same intervals in real time.
 class Timing(typing.NamedTuple):
     beat_seconds: float
     process_ttl_seconds: float
@@ -53,6 +53,16 @@ def _seconds(value: float) -> datetime.timedelta:
     return datetime.timedelta(seconds=value)
 
 
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class ProcessInfo(typing.NamedTuple):
     name: str
     role: str
@@ -64,12 +74,9 @@ class ProcessInfo(typing.NamedTuple):
     detail: str | None
 
 
-# One row per process in the `processes` table.
-#
-# For a collector the row also carries its watermark W, which is a promise: every
-# observation this process commits from now on has available_at >= W. The promise holds
-# because available_at and W are both read from the clock inside a write transaction,
-# the clock never goes backwards, and one process writes one transaction at a time.
+# One row per process. A collector's row carries its watermark W, a promise that every
+# observation it commits from now on has available_at >= W. It holds because both are
+# read from the clock inside a write transaction and a process's clock never goes back.
 class Heartbeat(Process):
     def __init__(self, store: Store, clock: Clock, name: str, role: str, timing: Timing):
         self._store = store
@@ -79,12 +86,15 @@ class Heartbeat(Process):
         self._timing = timing
         self._last_beat = None
 
-    @property
-    def name(self) -> str:
-        return self._name
-
     def start(self):
         with self._store.transaction() as conn:
+            row = conn.execute(
+                'SELECT pid FROM processes WHERE name = ? AND heartbeat_at IS NOT NULL',
+                (self._name,),
+            ).fetchone()
+            # Two processes under one name would share a watermark and every lease.
+            if row is not None and row[0] != os.getpid() and _is_running(row[0]):
+                raise RuntimeError(f'{self._name} is already running as pid {row[0]}')
             stamp = to_iso(self._clock.stamp())
             conn.execute(
                 'INSERT OR REPLACE INTO processes (name, role, pid, started_at, '
@@ -149,10 +159,9 @@ def is_alive(info: ProcessInfo, now: datetime.datetime, timing: Timing) -> bool:
 
 
 # True when every live collector has promised to write nothing more before tick_at, so
-# the snapshot at tick_at is complete and will read the same in any later replay.
-#
-# A collector whose heartbeat has lapsed is not waited for: whatever it was writing was
-# rolled back when it died, and if it comes back its next stamp is later than tick_at.
+# the snapshot at tick_at is complete and will read the same in any later replay. A
+# collector whose heartbeat has lapsed is not waited for: whatever it commits next is
+# stamped at commit time, which is later than tick_at.
 def watermark_reached(
     store: Store, tick_at: datetime.datetime, now: datetime.datetime, timing: Timing
 ) -> bool:
@@ -287,7 +296,7 @@ class StoreAlerts(LogAlerts):
         with self._store.transaction() as conn:
             conn.execute(
                 'INSERT INTO alerts (at, process, text) VALUES (?, ?, ?)',
-                (to_iso(self._clock.now), self._process, text),
+                (to_iso(self._clock.stamp()), self._process, text),
             )
 
 

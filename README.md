@@ -41,11 +41,11 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.12 is installed automaticall
 
 ```bash
 uv sync
-uv run pytest                                   # 352 tests, about 75 seconds
+uv run pytest                                   # 354 tests, about 90 seconds
 
 # Seven simulated days, three artists, with injected failures. About 25 seconds.
 uv run index run --fresh --days 7 --faults config/faults_demo.yaml \
-    --shadow prompt_ema_v1 --shadow prompt_weights_v2
+    --shadow baseline_ema_v1 --shadow baseline_weights_v2
 
 uv run index replay                             # recompute every published value
 uv run index explain charli_xcx 2026-12-02T10:15:00Z   # trace one value to its inputs
@@ -90,15 +90,16 @@ flowchart TD
     V -. "replay recomputes every value" .-> SN
 ```
 
-Everything runs on one event loop with an injected clock. A live run reads the wall clock;
-a simulated run jumps to the next scheduled event. The code under test is the same, so a
-week of operation, failures included, runs in seconds and is repeatable byte for byte.
+Collection and publication meet only in the database: one writes observations, the
+other reads them. All code takes time from an injected clock, so a simulated week,
+failures included, runs in seconds on one event loop and is repeatable byte for byte.
+In operation the same code runs as [separate processes](#running-as-separate-processes).
 
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) goes through each part in detail, with a
-diagram per part and the format of everything passed between them.
+Storage is SQLite, for its transactions and unique constraints. The schema moves to
+Postgres unchanged in shape.
 
-Storage is SQLite. One process needs transactions and unique constraints more than it
-needs analytical speed, and the schema moves to Postgres unchanged in shape.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has a diagram per part and the format of
+everything passed between them.
 
 ## Three questions the design answers
 
@@ -150,9 +151,9 @@ A formula is a pure function plus a config file. It cannot fetch data, read a cl
 write to storage.
 
 ```yaml
-# formulas/prompt_weights_v2.yaml
-id: prompt_weights_v2
-parent: prompt_v1
+# formulas/baseline_weights_v2.yaml
+id: baseline_weights_v2
+parent: baseline_v1
 function: attention_index.formulas.WEIGHTED_LOG
 params:
   scale: 100
@@ -168,10 +169,10 @@ notes: Reddit is the cheapest input to move, so it counts for less.
   observation rows it used, which link to the raw responses.
 
 ```bash
-uv run index diff prompt_v1 prompt_ema_v1            # what changed
-uv run index backtest prompt_v1 prompt_ema_v1 --from 2026-12-01T00:00:00Z --to 2026-12-08T00:00:00Z
+uv run index diff baseline_v1 baseline_ema_v1            # what changed
+uv run index backtest baseline_v1 baseline_ema_v1 --from 2026-12-01T00:00:00Z --to 2026-12-08T00:00:00Z
 uv run index compare 4 5 --jump-at 2026-12-04T14:00:00Z
-uv run index promote prompt_ema_v1 --effective-at 2026-12-08T00:00:00Z   # dry run
+uv run index promote baseline_ema_v1 --effective-at 2026-12-08T00:00:00Z   # dry run
 ```
 
 `register` and `promote` are dry runs unless `--live` is passed. A promotion takes effect
@@ -181,7 +182,7 @@ the switch.
 
 Comparison of the two formulas in the chart above, for the same artist and data:
 
-| Metric | `prompt_v1` | `prompt_ema_v1` |
+| Metric | `baseline_v1` | `baseline_ema_v1` |
 |---|---|---|
 | Tick-to-tick volatility | 1.57 | 0.27 |
 | Largest single move | 11.2 | 0.7 |
@@ -193,62 +194,47 @@ tooling exists so that trade-off is measured, not argued.
 
 ## Running as separate processes
 
-The simulation above runs everything on one event loop, which is what makes it exactly
-repeatable. For real operation collection and publishing are separate processes that
-share only the database, so a slow fetch cannot delay a tick and one crash does not stop
-everything.
+In operation, collectors and the publisher are separate processes that share only the
+database. A slow fetch cannot delay a tick, and one crash does not stop everything.
 
 ```mermaid
-flowchart TD
-    UP["index up<br/>supervisor: starts, restarts, stops"]
-    UP --> C1["index collect<br/>collector-1"]
-    UP --> C2["index collect<br/>collector-2"]
-    UP --> PB["index publish<br/>publisher-1"]
-    C1 -- "observations, heartbeat + watermark" --> DB[("database")]
-    C2 -- "observations, heartbeat + watermark" --> DB
-    DB -- "observations, watermarks" --> PB
+flowchart LR
+    UP["index up<br/>supervisor"] -. "starts, restarts" .-> C1 & C2 & PB
+    C1["collector-1"] & C2["collector-2"] -- "observations,<br/>heartbeat, watermark" --> DB[("database")]
+    DB -- "observations,<br/>watermarks" --> PB["publisher-1"]
     PB -- "index values" --> DB
     PB --> FEED["feeds"]
-    ST["index status"] -. "reads" .-> DB
 ```
 
-Splitting one process into several creates four problems. Each has one mechanism.
+More than one process creates four problems. Each has one mechanism.
 
 | Problem | Mechanism |
 |---|---|
-| The publisher reads at tick time T a moment before a collector commits a row stamped just before T. The published value would then differ from a later replay. | **Watermark.** Rows are stamped as available at the moment they are committed. Each collector keeps stating "I will write nothing more before W". The publisher computes tick T once every live collector is past T, or after a two-second grace period for one that is alive but busy. |
-| Two collectors want the same job, the same rate-limit budget, or the same stream. | **Guarded claims and leases.** A job is claimed by an update that names the status it expects; the loser skips it. The rate-limit and quota counters are rows in the shared database. A named, expiring lease lets exactly one collector read the stream. |
-| Two publishers. | **Leader lease.** Only the holder of the publisher lease publishes; another stands by and takes over when the lease lapses. The database also refuses a second value for the same tick. |
-| A process was down. | **Catch-up from the record.** A restarted publisher computes the ticks it missed, each from what was known at that tick's time, so they are the values that would have been published then. A dead collector's jobs are taken back when their leases expire; collections whose time has passed are recorded as gaps. |
+| The publisher reads tick `T` just before a collector commits a row stamped before `T`. Replay would later disagree with what was published | **Watermark.** Rows are stamped when committed, and each collector keeps stating "nothing more before `W`". The publisher waits until every live collector is past `T`, or two seconds for one that is alive but busy |
+| Two collectors want the same job, rate-limit budget or stream | **Guarded claims and leases.** A job claim names the status it expects, and the loser skips. Budgets are rows in the shared database. An expiring lease gives the stream one reader |
+| Two publishers | **Leader lease.** Only the holder publishes; a standby takes over when the lease lapses. The database also refuses a second value for a tick |
+| A process was down | **Catch-up.** A restarted publisher computes the ticks it missed, each from what was known at that tick's time. A dead collector's jobs are taken back; slots whose time has passed are recorded as gaps |
 
-The cost of the watermark is that an official tick is published a moment after T, not
-at T. In a one-hour run on real data it was under a second for every tick (times are
-stored in whole seconds, and every tick was stamped with its own second). The value is
-still "as of T".
+This was checked two ways:
 
-That run used two collectors and one publisher on the live sources: 12 official ticks
-and 180 indicative values, all OK, with zero replay mismatches. The collector holding
-the stream lease and then the publisher were killed during it. Each was restarted
-within a second and took its lease back, and no tick or stream count was missed.
+- **Tests** start real processes on a clock running 600 times faster than real time,
+  kill a collector and then the publisher with `SIGKILL`, and check that no tick is
+  missing or repeated, the feed matches the database line for line, and every value
+  replays exactly.
+- **One hour on real data**, two collectors and one publisher, with the stream-holding
+  collector and then the publisher killed mid-run: 12 official ticks and 180 indicative
+  values, all OK, zero replay mismatches. Waiting for the watermark delayed each tick
+  by less than a second.
 
-`index up` is only a supervisor. It restarts a process that dies, with a growing delay,
-and stops everything if one keeps failing. It holds nothing the processes need, so they
-can also be started by hand with `index collect` and `index publish`.
-
-Tests start real processes on an accelerated clock, kill a collector and then the
-publisher with `SIGKILL` in the middle of a run, and check that no tick is missing or
-repeated, that the feed matches the database line for line, and that every value
-replays exactly.
-
-What each local piece stands for in a production deployment:
+What each local piece stands for in production:
 
 | Here | In production |
 |---|---|
-| SQLite file | Postgres. Rows are stamped by the database's own clock, which also removes clock differences between machines |
+| SQLite file | Postgres, stamping rows with its own clock, which also removes clock differences between machines |
 | `leases` table | Advisory locks or a coordination service |
-| Job claim by guarded update | A worker pool using `SELECT ... FOR UPDATE SKIP LOCKED` |
+| Job claim by guarded update | `SELECT ... FOR UPDATE SKIP LOCKED` |
 | Heartbeat and watermark rows | The same idea; watermarks are how stream processors decide a time window is complete |
-| `index up` | A container orchestrator or systemd |
+| `index up` supervisor | A container orchestrator or systemd |
 | JSONL feed file | A message log or WebSocket fan-out, fed from the database in the same order |
 | `index collect --source youtube` | One deployment per source, scaled to its rate limit |
 
@@ -298,46 +284,35 @@ each of polling with a late second fetch and of the Bluesky stream, side by side
 | Age of the Bluesky input at a tick (median) | 170 s | 17 s | 5 s |
 | Age of the YouTube input at the top of the hour | about 5 min | about 30 s | about 30 s |
 
-- **Every fetch finished within two seconds.** The original three- and five-minute head
-  starts were far more than needed for three artists.
-- **YouTube RSS counts are fresher than expected.** The view total changed at every hourly
-  collection. But the feed lists the latest 15 uploads, so the total falls when a new
-  upload pushes an old one out; it is not a steady counter.
-- **Bluesky counts move slowly for these artists.** About 65 to 75 posts a day for the two
-  larger artists and under 30 for the smallest, changing at roughly half of the
-  15-minute collections. A handful of posts moves the smallest artist's index.
-- **Bluesky is a weak stand-in for the largest artist.** Bad Bunny's post count is no
-  higher than Charli XCX's, so the live index separates them mainly through YouTube and
-  Deezer.
-- **Stream and search counts differ slightly.** After an hour the stream's count was one
-  to three posts below the search count taken twelve minutes earlier. The stream matches
-  the artist's name in the post text; what else the search matches is not established.
-- **Wikipedia is always about a day old.** Its age is measured from the day the data
-  covers, so the index shows it honestly instead of treating a fetch as fresh.
+- **Every fetch finished within two seconds**, so a source can be read seconds before
+  a tick, not minutes.
+- **The YouTube total is not a steady counter.** The feed lists the latest 15 uploads,
+  so the total falls when a new upload pushes an old one out.
+- **Bluesky is a weak signal for these artists.** Under 80 posts a day each, so a
+  handful of posts moves the smallest artist's index, and the largest artist's count is
+  no higher than the second's.
+- **Stream and search counts differ by one to three posts.** The stream matches the
+  artist's name in the post text; what else the search matches is not established.
 
-## Freshness
+### Freshness
 
-Computing the index takes well under a millisecond. How current a published value is
-depends on the sources and on when they are read, and the pipeline has three settings
-for that.
+Computing the index takes well under a millisecond. How current a value is depends on
+when the sources are read, and three settings control that:
 
-- **Late second fetch.** A source can be fetched twice per tick: early, leaving room for
-  retries, and again a few seconds before the tick (`refresh_lead_seconds`). The snapshot
-  rule already takes the newest value that arrived in time, so no extra logic chooses
-  between them, and a slow late fetch falls back to the early one.
-- **Stream instead of poll.** A source with `mode: stream` is fed continuously. Bluesky's
-  public stream delivers every post (about 40 a second); posts naming an artist are
-  counted and written as ordinary observations every 30 seconds. A stalled stream is not
-  reported as fresh: its inputs age, and the usual carried and halted rules apply. After
-  a dropped connection it resumes from its last position and counts nothing twice.
-- **Indicative value.** With `indicative_interval_seconds` set, the live formula is also
-  published every minute as its own run and its own feed. The official tick keeps its
-  fixed schedule, so every consumer sees it at the same moment and it can be recomputed
-  exactly; the fast value is for the time in between.
+- **Late second fetch** (`refresh_lead_seconds`). A source is fetched early, leaving
+  room for retries, and again seconds before the tick. The snapshot rule takes the
+  newest value that arrived in time, so a slow late fetch falls back to the early one.
+- **Stream instead of poll** (`mode: stream`). Bluesky's public stream delivers every
+  post; those naming an artist are counted and written as ordinary observations every
+  30 seconds. A stalled stream ages like any other input, and after a reconnect it
+  resumes from its last position.
+- **Indicative value** (`indicative_interval_seconds`). The live formula is also
+  published every minute as its own run and feed. The official tick keeps its fixed
+  schedule; the fast value is for the time in between.
 
-`index freshness` reports, for any database, how old each input was when a tick used it,
-how long collections took, and how often each source's value actually changed. The last
-of these shows whether reading a source more often would gain anything.
+`index freshness` reports how old each input was when a tick used it and how often
+each source's value actually changed, which shows whether reading it more often would
+gain anything.
 
 ## What the tests prove
 
@@ -352,10 +327,9 @@ of these shows whether reading a source more often would gain anything.
 | A rate limit pauses one source; the quota survives a restart | `test_ingestion_failures.py` |
 | A registered formula cannot be changed | `test_formula_registry.py` |
 | Promotion never touches published history | `test_e2e.py::test_promotion_switches_formula_without_touching_history` |
-
-An independent review of the finished code found seven defects in edge paths, such as a
-half-written feed line blocking a restart. Each is fixed and kept fixed by a test in
-`tests/test_review_findings.py`.
+| Two processes cannot both run a job, read the stream or publish a tick | `test_coordination.py` |
+| Killing a collector and the publisher mid-run loses and repeats nothing | `test_processes.py` |
+| A crash between storing a value and writing the feed leaves no hole | `test_edge_cases.py` |
 
 ## What building it showed about the index itself
 
@@ -376,28 +350,23 @@ with whoever owns the formula.
 
 ## Known limits
 
-- **Free sources only.** Live collection uses stand-ins for two of the three baseline
-  inputs. The real ones need authenticated or paid access, and each platform's terms.
-  The live runs were short and low in volume.
-- **Corrections do not cascade.** Revising one tick of a smoothed formula does not recompute
-  the later ticks that depended on it.
-- **One machine, one clock.** The processes are separate but share a machine and its
-  clock. Across machines the database must be the clock, as the table above says; that
-  is described, not built.
+- **Free sources only.** Two of the three baseline inputs are stand-ins. The real ones
+  need authenticated or paid access, and each platform's terms.
+- **One machine, one clock.** Across machines the database must be the clock. That is
+  described above, not built.
 - **SQLite has one writer at a time.** Several collectors show correct coordination,
   not higher write throughput.
-- **A stalled former publisher could still write a feed line.** The database refuses a
-  second value for a tick, but the feed file has no such guard. A real feed needs a
-  fencing token.
-- **Real-time mode is lightly tested.** Tests drive it with a scripted clock, and it has
-  run for a few hours on real data, not for days.
-- **The stream keeps its 24-hour window in memory.** After a restart it is reloaded from
-  the search API, which can differ slightly from what the stream had counted.
-- **No anomaly detection.** Inputs are checked for shape and completeness only. Nothing
-  yet judges whether a value is plausible or produced by bots.
-- **The feed is a file.** A trading system would need it served over a push channel.
-- **Thresholds are starting values.** The carry-forward and halt ages in
-  `config/sources.yaml` are reasoned defaults, not tuned on real data.
+- **The feed is a file with no fencing.** The database refuses a second value for a
+  tick, but a stalled former publisher could still append a line. A real feed is a push
+  channel with a fencing token.
+- **The stream's 24-hour window is in memory.** After a restart it is reloaded from the
+  search API, which can differ by a few posts.
+- **Corrections do not cascade.** Revising one tick of a smoothed formula does not
+  recompute the later ticks that depended on it.
+- **No anomaly detection.** Inputs are checked for shape and completeness, not for
+  whether a value is plausible or produced by bots.
+- **Lightly run.** Live runs lasted hours, not days, and the carry-forward and halt
+  ages are reasoned defaults, not tuned.
 
 ## Layout
 
@@ -415,5 +384,5 @@ attention_index/
   engine.py publisher.py replay.py                                        publishing, replay
   coordination.py supervisor.py status.py   heartbeats, watermarks, leases; processes
   app.py cli.py      wiring and the `index` command
-tests/               352 tests, none using the network
+tests/               354 tests, none using the network
 ```

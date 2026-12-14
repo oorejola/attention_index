@@ -24,14 +24,10 @@ class ChildReport(typing.NamedTuple):
 # the supervisor is killed, the children can be started by hand against the same
 # database and carry on.
 #
-# A child that exits with code 0 has finished (it reached its end time or was asked to
-# stop) and is not restarted. Any other exit, including being killed, is a failure and
-# the child is started again after a delay that doubles each time, up to a limit. A
-# child that keeps failing stops the whole deployment, because restarting forever would
-# hide the fault.
-#
-# The sleeps and timers here are durations, not times of day, so they do not go through
-# the pipeline's Clock.
+# A child that exits with code 0 has finished and is not restarted. Any other exit is a
+# failure: the child is started again after a delay that doubles each time. A child that
+# keeps failing without a healthy spell in between stops the whole deployment, because
+# restarting forever would hide the fault.
 class Supervisor:
     def __init__(
         self,
@@ -39,7 +35,8 @@ class Supervisor:
         max_restarts: int = 10,
         first_delay_seconds: float = 0.5,
         max_delay_seconds: float = 5.0,
-        stop_timeout_seconds: float = 10.0,
+        stop_timeout_seconds: float = 25.0,
+        healthy_seconds: float = 60.0,
         poll_seconds: float = 0.1,
         launch: typing.Callable = subprocess.Popen,
     ):
@@ -48,10 +45,13 @@ class Supervisor:
         self._first_delay = first_delay_seconds
         self._max_delay = max_delay_seconds
         self._stop_timeout = stop_timeout_seconds
+        self._healthy_seconds = healthy_seconds
         self._poll_seconds = poll_seconds
+        self._started_at = {}
         self._launch = launch
         self._children = {}
         self._restarts = {}
+        self._failures = {}
         self._last_exit = {}
         self._restart_at = {}
         self._finished = set()
@@ -75,6 +75,7 @@ class Supervisor:
     def _start(self, spec: ChildSpec):
         _logger.info('starting %s', spec.name)
         self._children[spec.name] = self._launch(list(spec.command))
+        self._started_at[spec.name] = time.monotonic()
 
     def _delay(self, restarts: int) -> float:
         return min(self._first_delay * 2 ** (restarts - 1), self._max_delay)
@@ -99,9 +100,12 @@ class Supervisor:
                 _logger.info('%s finished', name)
                 self._finished.add(name)
                 continue
+            if time.monotonic() - self._started_at[name] >= self._healthy_seconds:
+                self._failures[name] = 0
+            self._failures[name] = self._failures.get(name, 0) + 1
             restarts = self._restarts.get(name, 0) + 1
             self._restarts[name] = restarts
-            if restarts > self._max_restarts:
+            if self._failures[name] > self._max_restarts:
                 _logger.error(
                     '%s exited with %s and has now failed %s times; stopping everything',
                     name,
@@ -109,7 +113,7 @@ class Supervisor:
                     restarts,
                 )
                 return False
-            delay = self._delay(restarts)
+            delay = self._delay(self._failures[name])
             _logger.warning(
                 '%s exited with %s; restart %s in %.1fs', name, code, restarts, delay
             )
@@ -146,15 +150,17 @@ class Supervisor:
     def run(self, install_signals: bool = True) -> int:
         if install_signals:
             self._install_signals()
-        for spec in self._specs:
-            self._start(spec)
         code = 0
-        while not self._stopping:
-            if not self._check():
-                code = 1
-                break
-            if len(self._finished) == len(self._specs):
-                break
-            time.sleep(self._poll_seconds)
-        self._stop_children()
+        try:
+            for spec in self._specs:
+                self._start(spec)
+            while not self._stopping:
+                if not self._check():
+                    code = 1
+                    break
+                if len(self._finished) == len(self._specs):
+                    break
+                time.sleep(self._poll_seconds)
+        finally:
+            self._stop_children()
         return code

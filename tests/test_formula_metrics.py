@@ -93,7 +93,7 @@ def test_response_lag_is_none_without_a_move():
 
 
 def test_response_lag_of_the_ema_formula_is_about_one_half_life():
-    params = load_spec('formulas/prompt_ema_v1.yaml').params
+    params = load_spec('formulas/baseline_ema_v1.yaml').params
     series = []
     state = {}
     # The jump happens at tick 4. 1200 ticks (25 half-lives) lets the EMA settle.
@@ -126,8 +126,8 @@ def test_contribution_shares_average_the_per_tick_shares():
     assert metrics.contribution_shares([]) == {}
 
 
-def test_manipulation_cost_matches_the_closed_form_for_prompt_v1():
-    v1 = load_spec('formulas/prompt_v1.yaml').params
+def test_manipulation_cost_matches_the_closed_form_for_baseline_v1():
+    v1 = load_spec('formulas/baseline_v1.yaml').params
     snap = make_snapshot(T0, 1000, 5, 1_000_000)
     cost = metrics.manipulation_cost(WEIGHTED_LOG, v1, snap)
     # 30 * ln((1 + R') / (1 + R)) = 10 with R = 5.
@@ -146,9 +146,9 @@ def test_manipulation_cost_matches_the_closed_form_for_prompt_v1():
     assert snap.observations['reddit_posts'].value == 5
 
 
-def test_manipulation_cost_is_larger_for_prompt_weights_v2():
-    v1 = load_spec('formulas/prompt_v1.yaml').params
-    v2 = load_spec('formulas/prompt_weights_v2.yaml').params
+def test_manipulation_cost_is_larger_for_baseline_weights_v2():
+    v1 = load_spec('formulas/baseline_v1.yaml').params
+    v2 = load_spec('formulas/baseline_weights_v2.yaml').params
     for reddit, points in ((5, 10.0), (50, 10.0), (500, 25.0)):
         snap = make_snapshot(T0, 1000, reddit, 1_000_000)
         cost_v1 = metrics.manipulation_cost(WEIGHTED_LOG, v1, snap, points=points)
@@ -163,7 +163,7 @@ def test_manipulation_cost_is_larger_for_prompt_weights_v2():
 
 
 def test_manipulation_cost_of_a_stateful_formula_is_for_the_next_tick():
-    params = load_spec('formulas/prompt_ema_v1.yaml').params
+    params = load_spec('formulas/baseline_ema_v1.yaml').params
     first = WEIGHTED_LOG_EMA.compute(make_snapshot(T0, 1000, 5, 1_000_000), {}, params)
     snap = make_snapshot(T0 + QUARTER, 1000, 5, 1_000_000)
     cost = metrics.manipulation_cost(WEIGHTED_LOG_EMA, params, snap, first.state)
@@ -175,7 +175,7 @@ def test_manipulation_cost_of_a_stateful_formula_is_for_the_next_tick():
     assert cost.extra == math.ceil(closed_form)
     assert cost.extra > 1_000_000
 
-    # Without a previous state the EMA has no memory yet and behaves like prompt_v1.
+    # Without a previous state the EMA has no memory yet and behaves like baseline_v1.
     fresh = metrics.manipulation_cost(WEIGHTED_LOG_EMA, params, snap)
     assert fresh.stateful is True
     assert fresh.extra == 3
@@ -217,7 +217,8 @@ def _backtest(store, spec, function, ticks, halted=()) -> int:
                 canonical_json(state),
             )
         store.conn.execute(
-            'INSERT INTO index_values (run_id, artist, tick_at, formula_id, formula_hash, '
+            'INSERT INTO index_values (run_id, artist, tick_at, formula_id, '
+            'formula_hash, '
             'value, status, components_json, state_json, flags_json, published_at) '
             "VALUES (?, 'a', ?, ?, ?, ?, ?, ?, ?, '[]', ?)",
             (
@@ -235,9 +236,9 @@ def _backtest(store, spec, function, ticks, halted=()) -> int:
 
 
 def _compare_fixture(store):
-    v1 = load_spec('formulas/prompt_v1.yaml')
-    v2 = load_spec('formulas/prompt_weights_v2.yaml')
-    ema = load_spec('formulas/prompt_ema_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
+    v2 = load_spec('formulas/baseline_weights_v2.yaml')
+    ema = load_spec('formulas/baseline_ema_v1.yaml')
     for spec in (v1, v2, ema):
         register(store, spec, T0, live=True)
     ticks = []
@@ -262,8 +263,8 @@ def test_compare_runs_assembles_the_metrics(store):
     jump_at = ticks[4]
     result = metrics.compare_runs(store, run_v1, run_v2, ['a'], jump_at=jump_at)
 
-    assert result['run_a']['formula_id'] == 'prompt_v1'
-    assert result['run_b']['formula_id'] == 'prompt_weights_v2'
+    assert result['run_a']['formula_id'] == 'baseline_v1'
+    assert result['run_b']['formula_id'] == 'baseline_weights_v2'
     assert result['same_data'] is True
     assert sorted(result['formula_diff']['params']) == [
         'weights.reddit_posts',
@@ -329,7 +330,7 @@ def test_format_comparison_is_an_aligned_table(store):
     text = metrics.format_comparison(result)
     print(text)
     lines = text.split('\n')
-    assert lines[0].startswith(f'A: run {run_v1}  prompt_v1  BACKTEST  hash ')
+    assert lines[0].startswith(f'A: run {run_v1}  baseline_v1  BACKTEST  hash ')
     assert 'same data: yes' in lines
     assert '  weights.reddit_posts: 0.3 -> 0.2' in lines
     assert 'artist: a' in lines
@@ -363,7 +364,7 @@ def test_format_comparison_is_an_aligned_table(store):
         'share reddit_posts',
         'share spotify_followers',
         'share youtube_views',
-        'reddit posts for +10',
+        'smallest input for +10',
     ]
     published = table[2 + labels.index('published')].split()
     assert published == ['published', '7', '8']

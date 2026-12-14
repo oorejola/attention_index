@@ -31,13 +31,13 @@ def make_snapshot(as_of, youtube=None, reddit=None, spotify=None) -> Snapshot:
 
 
 def v1_value(youtube, reddit, spotify) -> float:
-    params = load_spec('formulas/prompt_v1.yaml').params
+    params = load_spec('formulas/baseline_v1.yaml').params
     snapshot = make_snapshot(T0, youtube, reddit, spotify)
     return WEIGHTED_LOG.compute(snapshot, {}, params).value
 
 
-def test_prompt_v1_reproduces_the_definition():
-    spec = load_spec('formulas/prompt_v1.yaml')
+def test_baseline_v1_reproduces_the_definition():
+    spec = load_spec('formulas/baseline_v1.yaml')
     assert spec.function == 'attention_index.formulas.WEIGHTED_LOG'
     result = WEIGHTED_LOG.compute(make_snapshot(T0, 1000, 50, 1_000_000), {}, spec.params)
     expected = 100 * (0.5 * math.log(1001) + 0.3 * math.log(51) + 0.2 * math.log(1000001))
@@ -57,7 +57,7 @@ def test_prompt_v1_reproduces_the_definition():
     )
 
 
-def test_prompt_v1_documented_sensitivities():
+def test_baseline_v1_documented_sensitivities():
     base = v1_value(1000, 5, 1_000_000)
     assert v1_value(1000, 50, 1_000_000) - base == pytest.approx(64.2, abs=0.05)
     assert v1_value(2000, 5, 1_000_000) - base == pytest.approx(34.7, abs=0.1)
@@ -65,7 +65,7 @@ def test_prompt_v1_documented_sensitivities():
 
 
 def test_stateless_formula_returns_the_state_it_was_given():
-    params = load_spec('formulas/prompt_v1.yaml').params
+    params = load_spec('formulas/baseline_v1.yaml').params
     state = {'anything': 1}
     result = WEIGHTED_LOG.compute(make_snapshot(T0, 1000, 50, 1_000_000), state, params)
     assert result.state == {'anything': 1}
@@ -74,11 +74,11 @@ def test_stateless_formula_returns_the_state_it_was_given():
 @pytest.mark.parametrize(
     'spec_file, function, state',
     [
-        ('formulas/prompt_v1.yaml', WEIGHTED_LOG, {}),
-        ('formulas/prompt_weights_v2.yaml', WEIGHTED_LOG, {}),
-        ('formulas/prompt_ema_v1.yaml', WEIGHTED_LOG_EMA, {}),
+        ('formulas/baseline_v1.yaml', WEIGHTED_LOG, {}),
+        ('formulas/baseline_weights_v2.yaml', WEIGHTED_LOG, {}),
+        ('formulas/baseline_ema_v1.yaml', WEIGHTED_LOG_EMA, {}),
         (
-            'formulas/prompt_ema_v1.yaml',
+            'formulas/baseline_ema_v1.yaml',
             WEIGHTED_LOG_EMA,
             {'ema': 700.0, 'last_tick': to_iso(T0 - QUARTER), 'raw': 690.0},
         ),
@@ -102,7 +102,7 @@ def test_compute_is_pure(spec_file, function, state):
 
 
 def test_weight_order_in_the_config_does_not_change_the_value():
-    params = load_spec('formulas/prompt_v1.yaml').params
+    params = load_spec('formulas/baseline_v1.yaml').params
     reordered = {'scale': params['scale'], 'weights': {}}
     for metric in reversed(list(params['weights'])):
         reordered['weights'][metric] = params['weights'][metric]
@@ -114,7 +114,7 @@ def test_weight_order_in_the_config_does_not_change_the_value():
 
 @pytest.mark.parametrize('function', [WEIGHTED_LOG, WEIGHTED_LOG_EMA])
 def test_missing_metric_raises_with_formula_and_metric_name(function):
-    params = load_spec('formulas/prompt_ema_v1.yaml').params
+    params = load_spec('formulas/baseline_ema_v1.yaml').params
     snapshot = make_snapshot(T0, youtube=1000, reddit=None, spotify=1_000_000)
     with pytest.raises(MissingMetricError, match='reddit_posts') as raised:
         function.compute(snapshot, {}, params)
@@ -124,8 +124,8 @@ def test_missing_metric_raises_with_formula_and_metric_name(function):
 
 
 def test_ema_first_tick_equals_raw():
-    ema_params = load_spec('formulas/prompt_ema_v1.yaml').params
-    v1_params = load_spec('formulas/prompt_v1.yaml').params
+    ema_params = load_spec('formulas/baseline_ema_v1.yaml').params
+    v1_params = load_spec('formulas/baseline_v1.yaml').params
     snapshot = make_snapshot(T0, 1000, 50, 1_000_000)
     raw = WEIGHTED_LOG.compute(snapshot, {}, v1_params)
     result = WEIGHTED_LOG_EMA.compute(snapshot, {}, ema_params)
@@ -135,7 +135,7 @@ def test_ema_first_tick_equals_raw():
 
 
 def _ema_after_jump(step: datetime.timedelta, steps: int):
-    params = load_spec('formulas/prompt_ema_v1.yaml').params
+    params = load_spec('formulas/baseline_ema_v1.yaml').params
     before = WEIGHTED_LOG_EMA.compute(make_snapshot(T0, 1000, 5, 1_000_000), {}, params)
     result = before
     for index in range(1, steps + 1):
@@ -158,7 +158,7 @@ def test_ema_skipped_ticks_land_on_the_same_value():
     _, skipped = _ema_after_jump(datetime.timedelta(hours=12), 1)
     assert skipped.value == pytest.approx(stepped.value, rel=1e-12)
     # An irregular path (one missed hour in the middle) also ends at the same value.
-    params = load_spec('formulas/prompt_ema_v1.yaml').params
+    params = load_spec('formulas/baseline_ema_v1.yaml').params
     result = WEIGHTED_LOG_EMA.compute(make_snapshot(T0, 1000, 5, 1_000_000), {}, params)
     for minutes in (15, 30, 45, 105, 120, 720):
         snapshot = make_snapshot(
@@ -169,7 +169,7 @@ def test_ema_skipped_ticks_land_on_the_same_value():
 
 
 def test_ema_rejects_ticks_out_of_order():
-    params = load_spec('formulas/prompt_ema_v1.yaml').params
+    params = load_spec('formulas/baseline_ema_v1.yaml').params
     first = WEIGHTED_LOG_EMA.compute(make_snapshot(T0, 1000, 5, 1_000_000), {}, params)
     with pytest.raises(ValueError, match='in order'):
         WEIGHTED_LOG_EMA.compute(

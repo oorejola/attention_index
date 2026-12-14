@@ -237,7 +237,8 @@ def test_backfill_writes_estimated_observations_once(store, config):
     start = at(0)
     end = at(6)
     written = backfill(store, config, start, end, 120)
-    # 24 Reddit slots and 6 YouTube slots for three artists. Spotify has none before 06:00.
+    # 24 Reddit slots and 6 YouTube slots for three artists. Spotify has none before
+    # 06:00.
     assert written == (24 + 6) * 3
     rows = query(
         store,

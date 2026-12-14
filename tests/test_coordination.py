@@ -1,5 +1,7 @@
 import datetime
+import os
 import posixpath
+import subprocess
 import sys
 
 import pytest
@@ -116,7 +118,7 @@ def test_lease_keeper_hands_a_stream_from_one_process_to_another(tmp_path):
     assert events[-1] == 'a on'
 
 
-# ---- heartbeats and the watermark -------------------------------------------------------
+# ---- heartbeats and the watermark ------------------------------------------------------
 
 
 def test_watermark_blocks_until_every_live_collector_has_passed_the_tick(tmp_path):
@@ -201,7 +203,7 @@ def test_rows_committed_after_a_watermark_are_stamped_after_it(tmp_path):
     store.close()
 
 
-# ---- several collectors -----------------------------------------------------------------
+# ---- several collectors ----------------------------------------------------------------
 
 
 def test_two_workers_cannot_both_run_one_job(tmp_path):
@@ -266,7 +268,7 @@ def test_bootstrap_jobs_are_created_once_however_many_collectors_start(tmp_path)
     assert sources == [('reddit',)]
 
 
-# ---- the publisher process ----------------------------------------------------------------
+# ---- the publisher process -------------------------------------------------------------
 
 
 # Collection without publishing, on simulated time, as a collector process would do it.
@@ -298,7 +300,7 @@ def test_publisher_waits_for_the_watermark_then_for_the_grace_period_only(tmp_pa
     config = load_config('config')
     store_c, store_p = _two_stores(tmp_path)
     app.register_all(store_p, config, 'formulas', START)
-    app.ensure_initial_promotion(store_p, config, 'prompt_v1', START)
+    app.ensure_initial_promotion(store_p, config, 'baseline_v1', START)
     _collect_only(store_c, config, START - _seconds(7200), START + _seconds(3600))
 
     tick = utc(2026, 12, 3, 9, 15, 0)
@@ -344,12 +346,12 @@ def test_restarted_publisher_fills_in_missed_ticks_with_the_original_values(tmp_
     config = load_config('config')
     end = START + _seconds(3 * 3600)
     reference = Store(posixpath.join(str(tmp_path), 'reference.db'))
-    app.simulate(reference, config, START, end, 'prompt_v1', LogAlerts())
+    app.simulate(reference, config, START, end, 'baseline_v1', LogAlerts())
 
     store = Store(posixpath.join(str(tmp_path), 'interrupted.db'))
     feed = posixpath.join(str(tmp_path), 'feed')
     stopped = START + _seconds(3600)
-    app.simulate(store, config, START, stopped, 'prompt_v1', LogAlerts(), feed_dir=feed)
+    app.simulate(store, config, START, stopped, 'baseline_v1', LogAlerts(), feed_dir=feed)
     # The publisher is down for two hours. Collection carries on.
     _collect_only(store, config, stopped, end)
 
@@ -374,7 +376,7 @@ def test_only_the_lease_holder_publishes_and_a_standby_takes_over(tmp_path):
     config = load_config('config')
     store_a, store_b = _two_stores(tmp_path)
     app.register_all(store_a, config, 'formulas', START)
-    app.ensure_initial_promotion(store_a, config, 'prompt_v1', START)
+    app.ensure_initial_promotion(store_a, config, 'baseline_v1', START)
     _collect_only(store_a, config, START - app.WARMUP, START + _seconds(7200))
     feed = posixpath.join(str(tmp_path), 'feed')
 
@@ -411,7 +413,7 @@ def test_only_the_lease_holder_publishes_and_a_standby_takes_over(tmp_path):
     assert not loop_a.is_leader
 
 
-# ---- shared clock and alerts ---------------------------------------------------------------
+# ---- shared clock and alerts -----------------------------------------------------------
 
 
 def test_scaled_clock_is_shared_through_the_database(tmp_path):
@@ -439,7 +441,7 @@ def test_alerts_are_stored_for_other_processes_to_read(tmp_path):
     assert rows == [(to_iso(START), 'collector-1', 'reddit: circuit breaker opened')]
 
 
-# ---- the supervisor --------------------------------------------------------------------------
+# ---- the supervisor --------------------------------------------------------------------
 
 
 def _python(code: str) -> tuple[str, ...]:
@@ -492,3 +494,49 @@ def test_supervisor_gives_up_on_a_child_that_keeps_failing_and_stops_the_rest(tm
     assert reports['broken'] == 4
     # The healthy child was stopped too, not left running.
     assert reports['long'] == 0
+
+
+# A publisher killed after storing one artist's value for a tick: the next publisher
+# completes that tick for the other artists before moving on.
+def test_publisher_killed_part_way_through_a_tick_leaves_no_artist_without_it(tmp_path):
+    config = load_config('config')
+    store_a, store_b = _two_stores(tmp_path)
+    app.register_all(store_a, config, 'formulas', START)
+    app.ensure_initial_promotion(store_a, config, 'baseline_v1', START)
+    _collect_only(store_a, config, START - app.WARMUP, START + _seconds(7200))
+
+    tick = utc(2026, 12, 3, 9, 15, 0)
+    one_artist = config._replace(artists=config.artists[:1])
+    first = _publish_loop(store_a, one_artist, Clock(tick), None, 'publisher-a')
+    assert first.cycle()
+    assert len(_official(store_a)) == 1
+
+    second = _publish_loop(
+        store_b, config, Clock(tick + _seconds(905)), None, 'publisher-b'
+    )
+    assert second.cycle()
+    ticks = _official(store_b)
+    artists_at_tick = []
+    for artist, tick_at in ticks:
+        if tick_at == to_iso(tick):
+            artists_at_tick.append(artist)
+    assert len(artists_at_tick) == 3
+    assert len(ticks) == 6
+
+
+def test_a_second_process_cannot_start_under_a_running_process_name(tmp_path):
+    store_a, store_b = _two_stores(tmp_path)
+    clock = Clock(START)
+    timing = timing_for(clock)
+    Heartbeat(store_a, clock, 'collector-1', COLLECTOR, timing).start()
+    # The row now names another process that is running (this test's parent).
+    with store_a.transaction() as conn:
+        conn.execute('UPDATE processes SET pid = ?', (os.getppid(),))
+    with pytest.raises(RuntimeError):
+        Heartbeat(store_b, clock, 'collector-1', COLLECTOR, timing).start()
+    # A process that is gone left the name free, as after a kill.
+    gone = subprocess.Popen([sys.executable, '-c', 'pass'])
+    gone.wait()
+    with store_a.transaction() as conn:
+        conn.execute('UPDATE processes SET pid = ?', (gone.pid,))
+    Heartbeat(store_b, clock, 'collector-1', COLLECTOR, timing).start()

@@ -1,6 +1,7 @@
 import datetime
 import logging
 import math
+import sqlite3
 
 from attention_index.adapters.base import seeded_random, validate_metrics
 from attention_index.alerts import Alerts
@@ -28,9 +29,8 @@ _logger = logging.getLogger(__name__)
 _CLEARLY_NON_ZERO = 10.0
 
 
-# The one path by which a fetched payload becomes observation rows. Used by the worker
-# and by backfill. Writes one row per declared metric and returns the status written and
-# its detail text. Only OK and TRUNCATED rows carry a value.
+# The one path from a fetched payload to observation rows, one per declared metric.
+# Only OK and TRUNCATED rows carry a value.
 def write_observations(
     store: Store,
     source: SourceConfig,
@@ -167,9 +167,8 @@ class Worker(Process):
                 jobs.append(job)
         return jobs
 
-    # Every status change names the status it expects, so a job that was finished or taken
-    # over in the meantime aborts the surrounding transaction instead of being written
-    # twice.
+    # Every status change names the status it expects, so a job finished or taken over
+    # in the meantime aborts the transaction instead of being written twice.
     def _update_job(self, job: Job, expected: JobStatus, assignments: str, values: tuple):
         cursor = self._store.conn.execute(
             f'UPDATE jobs SET {assignments} WHERE job_id = ? AND status = ?',
@@ -243,16 +242,14 @@ class Worker(Process):
     # ---- process -----------------------------------------------------------------------
 
     def cycle(self) -> bool:
-        now = self._clock.now
         progressed = False
         for job in self._open_jobs():
             try:
-                if self._handle(job, now):
+                # A fresh reading per job: earlier fetches in this turn took real time.
+                if self._handle(job, self._clock.stamp()):
                     progressed = True
             except JobTaken as error:
-                # With several workers the list read above can be out of date. Every
-                # write to a job names the status it expects, so the slower worker's
-                # write, and everything in its transaction, is undone.
+                # The list read above was out of date: another worker has the job.
                 _logger.info('%s; another worker has it', error)
         return progressed
 
@@ -345,7 +342,7 @@ class Worker(Process):
             if first_zeros:
                 fetched.append(adapter.fetch(job.artist, now, gate))
             self._complete(job, source, attempt, now, fetched, first_zeros)
-        except JobTaken:
+        except (JobTaken, sqlite3.Error):
             raise
         except WorkerCrash as error:
             # Simulates the process dying: nothing is written and the job stays LEASED
@@ -360,9 +357,8 @@ class Worker(Process):
         except TransientError as error:
             self._on_transient(job, source, attempt, now, fetched, error)
         except Exception as error:  # noqa: BLE001
-            # An error the adapter did not classify, for example a bug in a parser. It is
-            # handled as a failed attempt of this one job, so a single bad source cannot
-            # stop collection and publishing for everything else.
+            # An unclassified error, such as a parser bug, fails this one attempt and
+            # does not stop collection for everything else.
             reason = f'unexpected {type(error).__name__}: {error}'
             self._alerts.send(f'{self._label(job)}: {reason}')
             self._on_transient(job, source, attempt, now, fetched, TransientError(reason))

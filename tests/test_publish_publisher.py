@@ -139,8 +139,8 @@ def test_late_arrival_is_used_at_the_next_tick_and_never_leaks_back(store, confi
     assert at_next.inputs[0].obs_id == late.obs_id
     assert at_next.value == expected_log_value(5000, 55, 10**6)
     # The tick already published at T still selects exactly what it recorded.
-    assert check_snapshot(store, config, at_t.value_id)
-    assert check_snapshot(store, config, at_next.value_id)
+    assert check_snapshot(store, at_t.value_id)
+    assert check_snapshot(store, at_next.value_id)
 
 
 def test_publishing_the_same_tick_twice_writes_one_row_per_artist(
@@ -326,7 +326,7 @@ def test_revise_writes_a_new_revision_and_leaves_the_original_untouched(
     backfill = add_observation(store, ARTIST, 'reddit_posts', 70, T - minutes(3))
     backfill = backfill._replace(obs_id=None, value=75.0, estimated_availability=True)
     backfill_id = store.insert_observation(backfill)
-    assert not check_snapshot(store, config, original.value_id)
+    assert not check_snapshot(store, original.value_id)
 
     revised_at = T + datetime.timedelta(days=3)
     revised = publisher.revise(original.value_id, 'reddit backfill', revised_at)
@@ -341,7 +341,7 @@ def test_revise_writes_a_new_revision_and_leaves_the_original_untouched(
     assert revised.value == expected_log_value(5000, 75, 10**6)
     assert revised.flags == ('ESTIMATED_AVAILABILITY', 'REVISION:reddit backfill')
     assert revised.inputs[0].obs_id == backfill_id
-    assert check_snapshot(store, config, revised.value_id)
+    assert check_snapshot(store, revised.value_id)
 
     assert read_tick(store, original.value_id) == original
     unchanged = store.conn.execute(

@@ -59,9 +59,7 @@ class PromotionResult(typing.NamedTuple):
     level_jump: dict
 
 
-# Loads a registered formula together with its code. validate_spec refuses a spec whose
-# code_version or hash no longer matches the function, so changed code can never run
-# under an old formula id.
+# Loads a registered formula with its code. Changed code is refused under an old id.
 def load_formula(store: Store, formula_id: str):
     spec = registry.get_spec(store, formula_id)
     function = registry.validate_spec(spec)
@@ -117,7 +115,8 @@ def live_formula_at(store: Store, tick_at: datetime.datetime) -> str | None:
 
 def list_promotions(store: Store) -> list[dict]:
     rows = store.conn.execute(
-        'SELECT promotion_id, formula_id, effective_at, created_at, level_jump_json, notes '
+        'SELECT promotion_id, formula_id, effective_at, created_at, level_jump_json, '
+        'notes '
         'FROM promotions ORDER BY effective_at, promotion_id'
     ).fetchall()
     result = []
@@ -169,9 +168,8 @@ def _level_jump(store: Store, config: Config, candidate: FormulaSpec) -> dict:
     return jumps
 
 
-# Makes a registered formula the live one from effective_at. Dry run unless live=True.
-# Values already published are never touched: the old formula's run simply ends and a
-# new run begins at the switch.
+# Makes a registered formula live from effective_at. Dry run unless live=True.
+# Published values are never touched: the old run ends and a new one begins.
 def promote(
     store: Store,
     config: Config,
@@ -215,27 +213,21 @@ def find_or_create_run(
     now: datetime.datetime,
     start_at: datetime.datetime,
 ) -> int:
-    # A run is one formula version under one set of age thresholds. If either changes,
-    # a new run begins, so every run's recorded policy is the one its values were made
-    # with.
+    # A run is one formula version under one set of age thresholds; a change of
+    # either starts a new run.
     policy = _policy(config)
-    existing = runs.list_runs(store, formula_id=spec.formula_id, mode=mode)
-    for record in reversed(existing):
-        if record.formula_hash == spec.formula_hash and record.policy == policy:
-            return record.run_id
-    return runs.create_run(
-        store,
-        spec,
-        mode,
-        now,
-        start_at=start_at,
-        policy=policy,
-        git_commit=runs.git_commit(),
-    )
+    commit = runs.git_commit()
+    with store.transaction():
+        existing = runs.list_runs(store, formula_id=spec.formula_id, mode=mode)
+        for record in reversed(existing):
+            if record.formula_hash == spec.formula_hash and record.policy == policy:
+                return record.run_id
+        return runs.create_run(
+            store, spec, mode, now, start_at=start_at, policy=policy, git_commit=commit
+        )
 
 
-# The config as it was for a run: the current config with the run's recorded age
-# thresholds put back, so replay judges carried and halted inputs as the run did.
+# The config with a run's recorded age thresholds, so replay judges as the run did.
 def config_for_run(config: Config, policy: dict | None) -> Config:
     if not policy:
         return config
@@ -281,11 +273,9 @@ class App:
         if feed_dir is not None:
             destinations.append(JsonlDestination(feed_dir))
         self._publisher = Publisher(store, config, clock, destinations, alerts)
-        # Values committed to the database but not yet in the feed (a crash between the
-        # two) are sent now, whichever live run they belong to.
+        # Values stored but not yet in the feed (a crash between the two) are sent now.
         self._publisher.catch_up()
-        # The fast value has its own feed and raises no alerts of its own: it reads the
-        # same inputs as the official tick, which already alerts.
+        # The fast value has its own feed and raises no alerts of its own.
         self._indicative = None
         self._indicative_run_ids = []
         if config.indicative_interval_seconds is not None:
@@ -402,8 +392,8 @@ class App:
             )
 
 
-# Runs the whole pipeline on simulated time over [start, end). Calling it again on the
-# same database with a later window continues where the last call stopped.
+# Runs the whole pipeline on simulated time over [start, end). A later call on the
+# same database continues where this one stopped.
 def simulate(
     store: Store,
     config: Config,
@@ -446,8 +436,8 @@ def simulate(
     )
 
 
-# Computes each formula over [start, end) from stored observations. It uses the same
-# Publisher.run_ticks path as live publishing, with feeds switched off.
+# Computes each formula over [start, end) from stored observations, through the
+# same Publisher.run_ticks path as live publishing, with feeds switched off.
 def backtest(
     store: Store,
     config: Config,
@@ -510,9 +500,8 @@ _ONCE_LIMIT = datetime.timedelta(minutes=5)
 _ONCE_SETTLE = datetime.timedelta(seconds=2)
 
 
-# Collects every source for every artist straight away, without waiting for each
-# source's next scheduled slot. A daily source would otherwise leave the index NOT_READY
-# for up to a day after start.
+# Collects every source at once instead of waiting for its next slot, so a daily
+# source does not leave the index NOT_READY for a day.
 def create_bootstrap_jobs(
     store: Store, config: Config, now: datetime.datetime
 ) -> list[int]:
@@ -523,8 +512,8 @@ def create_bootstrap_jobs(
                 continue
             recent = to_iso(now - datetime.timedelta(seconds=source.cadence_seconds))
             for index, artist in enumerate(config.artists):
-                # Not if this source and artist already has a job within its last
-                # cadence: a restart, or a second collector, must not fetch it again.
+                # Not if one ran within the last cadence: a restart or a second collector
+                # must not fetch it again.
                 existing = store.conn.execute(
                     'SELECT 1 FROM jobs WHERE source = ? AND artist = ? '
                     'AND scheduled_at > ? LIMIT 1',
@@ -584,9 +573,8 @@ class _PublishOnce(Process):
         self._runtime.stop()
 
 
-# Makes live_formula the live formula from the tick interval containing `start`, unless
-# some formula is already live then. The check and the insert are one transaction, so
-# processes starting together cannot both insert.
+# Makes live_formula live unless a formula already is. One transaction, so processes
+# starting together cannot both insert.
 def ensure_initial_promotion(
     store: Store, config: Config, live_formula: str, start: datetime.datetime
 ):
@@ -601,9 +589,8 @@ def ensure_initial_promotion(
         )
 
 
-# Runs the pipeline on the real clock. The code path is the one simulate() uses; only the
-# clock differs. With once=True it collects every source once, publishes one tick and
-# returns.
+# Runs the pipeline on the real clock in one process, on the code path simulate() uses.
+# With once=True it collects every source once, publishes one tick and returns.
 def run_live(
     store: Store,
     config: Config,
@@ -647,19 +634,17 @@ def run_live(
     )
 
 
-# ---- Collection and publishing as separate processes ---------------------------------
-#
-# Each function below is the whole body of one operating-system process. The processes
-# share nothing but the database. See coordination.py for how they stay consistent.
+# ---- Collection and publishing as separate processes -----------------------------
+# Each function below is the body of one process. They share only the database;
+# coordination.py is how they stay consistent.
 
 
 def _stream_lease_name(source_id: str) -> str:
     return f'stream:{source_id}'
 
 
-# A collector: plans jobs, fetches, runs the streams it holds the lease for, and writes
-# observations. Any number may run against one database. source_ids limits it to some
-# sources, so a slow source can be given its own process.
+# A collector. Any number may run against one database; source_ids limits one to
+# some sources.
 def run_collector(
     store: Store,
     config: Config,
@@ -709,12 +694,13 @@ def run_collector(
 
     runtime.stop_on_signals()
     _logger.info('collector %s started at %s', name, to_iso(start))
-    runtime.run()
-
-    collector.stop_streams()
-    for keeper in keepers:
-        keeper.stop()
-    heartbeat.stop()
+    try:
+        runtime.run()
+    finally:
+        collector.stop_streams()
+        for keeper in keepers:
+            keeper.stop()
+        heartbeat.stop()
     _logger.info('collector %s stopped at %s', name, to_iso(clock.now))
 
 
@@ -739,11 +725,8 @@ def _first_tick_at_or_after(at: datetime.datetime, interval: int) -> datetime.da
 
 
 # The publishing side of a publisher process. It publishes only while it holds the
-# publisher lease; a second publisher process waits as a standby.
-#
-# Before each tick it waits for the collectors' watermarks (coordination.py), so the
-# snapshot at the tick time is complete. If a live collector stays silent it waits at
-# most the grace period.
+# publisher lease; a second publisher waits as a standby. Before each tick it waits for
+# the collectors' watermarks, or at most the grace period if a live collector is silent.
 class PublishLoop(Process):
     def __init__(
         self,
@@ -764,30 +747,30 @@ class PublishLoop(Process):
         self._timing = timing
         self._feed_dir = feed_dir
         self._shadow_ids = tuple(shadow_ids)
-        self._lease = Lease(store, clock, PUBLISHER_LEASE, name, timing.lease_ttl_seconds)
-        self._next_lease_try = None
+        lease = Lease(store, clock, PUBLISHER_LEASE, name, timing.lease_ttl_seconds)
+        self._keeper = LeaseKeeper(
+            lease, clock, timing.lease_renew_seconds, self._become_leader, self._stand_by
+        )
         self._app = None
         self._next_official = None
         self._next_indicative = None
-        self._ticks_published = 0
         self._waited_for = None
 
     @property
     def is_leader(self) -> bool:
         return self._app is not None
 
-    @property
-    def ticks_published(self) -> int:
-        return self._ticks_published
-
     def stop(self):
-        if self._app is not None:
-            self._app = None
-            self._lease.release()
+        self._app = None
+        self._keeper.stop()
 
-    def _become_leader(self, now: datetime.datetime):
-        # Built only now: the feed files are read here to find where the previous
-        # publisher stopped, and values it stored but did not send are sent.
+    def _stand_by(self):
+        self._app = None
+
+    def _become_leader(self):
+        now = self._clock.now
+        # Built only now: opening the feeds finds where the previous publisher stopped
+        # and sends any value it stored but did not send.
         self._app = App(
             self._store,
             self._config,
@@ -805,10 +788,11 @@ class PublishLoop(Process):
         if last is None:
             self._next_official = upcoming
         else:
-            # Ticks missed while no publisher ran are computed now. Each uses only what
-            # was available before its own tick time, so it is the value that would
-            # have been published then; published_at shows it went out late.
-            self._next_official = last + step
+            # Ticks missed while no publisher ran are computed now, each from what was
+            # available before its own tick time. The last stored tick is done again in
+            # case the previous publisher died part-way through its artists; values
+            # that exist are skipped.
+            self._next_official = last
             oldest = upcoming - _MAX_CATCH_UP_TICKS * step
             if self._next_official < oldest:
                 self._alerts.send(
@@ -816,28 +800,15 @@ class PublishLoop(Process):
                     f'to {to_iso(oldest - step)} were missed and are not computed'
                 )
                 self._next_official = oldest
-            elif self._next_official < upcoming:
+            elif self._next_official + step < upcoming:
                 _logger.warning(
-                    'catching up official ticks from %s', to_iso(self._next_official)
+                    'catching up official ticks after %s', to_iso(self._next_official)
                 )
         fast = self._config.indicative_interval_seconds
         self._next_indicative = None
         if fast is not None:
             self._next_indicative = _first_tick_at_or_after(now, fast)
         _logger.info('publisher %s is the active publisher', self._name)
-
-    def _renew(self, now: datetime.datetime):
-        if self._next_lease_try is not None and now < self._next_lease_try:
-            return
-        self._next_lease_try = now + datetime.timedelta(
-            seconds=self._timing.lease_renew_seconds
-        )
-        held = self._lease.acquire()
-        if held and self._app is None:
-            self._become_leader(now)
-        if not held and self._app is not None:
-            _logger.warning('publisher %s lost the lease, standing by', self._name)
-            self._app = None
 
     # The earliest due tick, official before indicative at equal times.
     def _due(self, now: datetime.datetime):
@@ -864,19 +835,19 @@ class PublishLoop(Process):
         return True
 
     def cycle(self) -> bool:
-        now = self._clock.now
-        self._renew(now)
-        if self._app is None:
-            return False
         progressed = False
         while True:
+            # The lease is renewed between ticks, so a long catch-up cannot outlive it.
+            self._keeper.cycle()
+            if self._app is None:
+                break
+            now = self._clock.now
             due = self._due(now)
             if due is None or not self._complete(due[0], now):
                 break
             tick_at, official = due
             if official:
                 self._app.publish(tick_at)
-                self._ticks_published = self._app.ticks_published
                 self._next_official = tick_at + datetime.timedelta(
                     seconds=self._config.publish_interval_seconds
                 )
@@ -900,7 +871,7 @@ def run_publisher(
     feed_dir: str | None = None,
     shadow_ids: typing.Sequence[str] = (),
     sleep_seconds: float = 0.1,
-) -> int:
+):
     runtime = Runtime(Mode.LIVE, clock, until, sleep_seconds)
     clock.measure_time(clock.wall_time())
     timing = timing_for(clock, config.publish_grace_seconds)
@@ -913,9 +884,9 @@ def run_publisher(
 
     runtime.stop_on_signals()
     _logger.info('publisher %s started at %s', name, to_iso(clock.now))
-    runtime.run()
-
-    loop.stop()
-    heartbeat.stop()
+    try:
+        runtime.run()
+    finally:
+        loop.stop()
+        heartbeat.stop()
     _logger.info('publisher %s stopped at %s', name, to_iso(clock.now))
-    return loop.ticks_published

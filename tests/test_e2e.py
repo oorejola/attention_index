@@ -31,9 +31,9 @@ class _World:
             self._config,
             START,
             END,
-            'prompt_v1',
+            'baseline_v1',
             self._alerts,
-            shadow_ids=['prompt_ema_v1'],
+            shadow_ids=['baseline_ema_v1'],
             feed_dir=self._feed_dir,
             fault_plan=load_fault_plan('config/faults_demo.yaml'),
         )
@@ -60,8 +60,10 @@ class _World:
 
     def rows(self, run_id: int) -> list:
         return self._store.conn.execute(
-            'SELECT artist, tick_at, revision, value, status, components_json, state_json, '
-            'flags_json FROM index_values WHERE run_id = ? ORDER BY artist, tick_at, revision',
+            'SELECT artist, tick_at, revision, value, status, components_json, '
+            'state_json, '
+            'flags_json FROM index_values WHERE run_id = ? ORDER BY artist, tick_at, '
+            'revision',
             (run_id,),
         ).fetchall()
 
@@ -101,7 +103,12 @@ def test_backtest_equals_live(world):
     live_run = world.summary.live_run_ids[0]
     shadow_run = world.summary.shadow_run_ids[0]
     backtests = app.backtest(
-        world.store, world.config, ['prompt_v1', 'prompt_ema_v1'], START, END, LogAlerts()
+        world.store,
+        world.config,
+        ['baseline_v1', 'baseline_ema_v1'],
+        START,
+        END,
+        LogAlerts(),
     )
     assert world.rows(backtests[0]) == world.rows(live_run)
     assert world.rows(backtests[1]) == world.rows(shadow_run)
@@ -176,7 +183,8 @@ def test_jobs_are_never_duplicated(world):
     ).fetchone()[0]
     assert duplicates == 0
     open_jobs = world.store.conn.execute(
-        "SELECT COUNT(*) FROM jobs WHERE status IN ('PENDING', 'LEASED') AND deadline < ?",
+        "SELECT COUNT(*) FROM jobs WHERE status IN ('PENDING', 'LEASED') AND "
+        'deadline < ?',
         (to_iso(END),),
     ).fetchone()[0]
     assert open_jobs == 0
@@ -190,7 +198,7 @@ def test_promotion_switches_formula_without_touching_history(tmp_path):
     switch = middle + datetime.timedelta(hours=6)
 
     first = app.simulate(
-        store, config, START, middle, 'prompt_v1', LogAlerts(), feed_dir=feed_dir
+        store, config, START, middle, 'baseline_v1', LogAlerts(), feed_dir=feed_dir
     )
     old_run = first.live_run_ids[0]
     before = store.conn.execute(
@@ -199,23 +207,23 @@ def test_promotion_switches_formula_without_touching_history(tmp_path):
 
     # A promotion may not reach back into published history.
     with pytest.raises(ValueError):
-        app.promote(store, config, 'prompt_ema_v1', START, middle, live=True)
+        app.promote(store, config, 'baseline_ema_v1', START, middle, live=True)
 
     # Dry run by default.
-    dry = app.promote(store, config, 'prompt_ema_v1', switch, middle)
+    dry = app.promote(store, config, 'baseline_ema_v1', switch, middle)
     assert not dry.live
     assert len(app.list_promotions(store)) == 1
     assert sorted(dry.level_jump) == ['bad_bunny', 'cameron_winter', 'charli_xcx']
 
-    app.promote(store, config, 'prompt_ema_v1', switch, middle, live=True)
+    app.promote(store, config, 'baseline_ema_v1', switch, middle, live=True)
     second = app.simulate(
-        store, config, middle, middle + DAY, 'prompt_v1', LogAlerts(), feed_dir=feed_dir
+        store, config, middle, middle + DAY, 'baseline_v1', LogAlerts(), feed_dir=feed_dir
     )
     assert len(second.live_run_ids) == 2
     new_run = second.live_run_ids[1]
 
-    old_spec = registry.get_spec(store, 'prompt_v1')
-    new_spec = registry.get_spec(store, 'prompt_ema_v1')
+    old_spec = registry.get_spec(store, 'baseline_v1')
+    new_spec = registry.get_spec(store, 'baseline_ema_v1')
     rows = store.conn.execute(
         'SELECT v.tick_at, v.formula_id, v.formula_hash, v.run_id FROM index_values v '
         "JOIN runs r ON r.run_id = v.run_id WHERE r.mode = 'LIVE' ORDER BY v.tick_at"
@@ -224,11 +232,11 @@ def test_promotion_switches_formula_without_touching_history(tmp_path):
     for tick_at, formula_id, formula_hash, run_id in rows:
         if tick_at < to_iso(switch):
             assert (formula_id, formula_hash, run_id) == (
-                'prompt_v1', old_spec.formula_hash, old_run
+                'baseline_v1', old_spec.formula_hash, old_run
             )  # fmt: skip
         else:
             assert (formula_id, formula_hash, run_id) == (
-                'prompt_ema_v1', new_spec.formula_hash, new_run
+                'baseline_ema_v1', new_spec.formula_hash, new_run
             )  # fmt: skip
 
     # Everything published before the promotion is exactly as it was.

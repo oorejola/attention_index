@@ -187,9 +187,8 @@ def _with_extra(snapshot: Snapshot, metric: str, extra: int) -> Snapshot:
     return snapshot._replace(observations=observations)
 
 
-# How much of `metric` (by default Reddit posts, the cheapest input to fake) must be
-# added to move the value by `points`. It is found by calling the formula on modified
-# snapshots, so it works for any formula whose value does not fall when the metric rises.
+# How much of `metric` must be added to move the value by `points`. Found by calling the
+# formula on modified snapshots, so it works for any formula that rises with the metric.
 def manipulation_cost(
     function: FormulaFunction,
     params: dict,
@@ -205,7 +204,7 @@ def manipulation_cost(
     base = function.compute(snapshot, prev_state, params)
     stateful = base.state != prev_state
     if not stateful:
-        note = 'stateless formula: the move is immediate and lasts while the posts do'
+        note = 'stateless formula: the move is immediate and lasts while the input does'
     elif prev_state:
         note = (
             'stateful formula: this is the cost of moving the value by that much at the '
@@ -281,12 +280,20 @@ def _cost_at_last_tick(store, run, artist, details, points) -> dict | None:
     try:
         spec = registry.get_spec(store, run.formula_id)
         function = registry.resolve_function(spec.function)
+        snapshot = snapshot_as_of(store, artist, last.tick_at)
+        # Reported for the input with the smallest count: in a logarithmic index that
+        # is where one extra unit moves the value most.
+        smallest = None
+        for metric in sorted(function.required_metrics(spec.params)):
+            obs = snapshot.observations.get(metric)
+            if obs is None or obs.value is None:
+                continue
+            if smallest is None or obs.value < snapshot.observations[smallest].value:
+                smallest = metric
+        if smallest is None:
+            return None
         cost = manipulation_cost(
-            function,
-            spec.params,
-            snapshot_as_of(store, artist, last.tick_at),
-            prev_state,
-            points,
+            function, spec.params, snapshot, prev_state, points, smallest
         )
     except (registry.FormulaError, MissingMetricError) as error:
         return {'at': to_iso(last.tick_at), 'extra': None, 'note': str(error)}
@@ -413,14 +420,18 @@ def _artist_rows(a: dict, b: dict, points: float) -> list[tuple[str, str, str]]:
                 _text(b['contribution'].get(metric)),
             )
         )
-    cost_a = _text(_nested(a, 'manipulation_cost', 'extra'))
-    cost_b = _text(_nested(b, 'manipulation_cost', 'extra'))
-    if _nested(a, 'manipulation_cost', 'stateful'):
-        cost_a += ' (next tick)'
-    if _nested(b, 'manipulation_cost', 'stateful'):
-        cost_b += ' (next tick)'
-    rows.append((f'reddit posts for +{points:g}', cost_a, cost_b))
+    rows.append((f'smallest input for +{points:g}', _cost_text(a), _cost_text(b)))
     return rows
+
+
+def _cost_text(run: dict) -> str:
+    extra = _nested(run, 'manipulation_cost', 'extra')
+    if extra is None:
+        return '-'
+    text = f'{extra} {_nested(run, "manipulation_cost", "metric")}'
+    if _nested(run, 'manipulation_cost', 'stateful'):
+        text += ' (next tick)'
+    return text
 
 
 def _run_line(label: str, run: dict) -> str:

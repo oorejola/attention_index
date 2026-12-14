@@ -42,7 +42,7 @@ def _ages(store: Store, metric: str) -> list[int]:
 def _run(tmp_path, config: Config, fault_plan=None) -> Store:
     store = Store(posixpath.join(str(tmp_path), 'index.db'))
     app.simulate(
-        store, config, START, END, 'prompt_v1', LogAlerts(), fault_plan=fault_plan
+        store, config, START, END, 'baseline_v1', LogAlerts(), fault_plan=fault_plan
     )
     return store
 

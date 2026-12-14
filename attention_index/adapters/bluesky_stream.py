@@ -13,7 +13,7 @@ from attention_index.adapters.bluesky import Bluesky, parse_created_at
 from attention_index.adapters.http import DEFAULT_USER_AGENT
 from attention_index.alerts import Alerts
 from attention_index.config import ArtistConfig, SourceConfig
-from attention_index.interfaces import FetchResult, SourceError
+from attention_index.interfaces import FetchResult
 from attention_index.models import ObsStatus
 from attention_index.ratelimit import OpenGate
 from attention_index.runtime import Clock, Runtime
@@ -324,7 +324,7 @@ class BlueskyStream:
     def _seed(self, artist: str, now: datetime.datetime):
         try:
             result = self._seeder.fetch(artist, now, OpenGate())
-        except SourceError as error:
+        except Exception as error:  # noqa: BLE001
             self._alerts.send(
                 f'{self._source.source_id}/{artist}: could not load the last 24 hours '
                 f'({type(error).__name__}: {error})'

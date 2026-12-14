@@ -159,7 +159,10 @@ def previous_value_id(
     before_tick: datetime.datetime,
     before_value_id: int | None = None,
 ) -> int | None:
-    sql = 'SELECT value_id FROM index_values WHERE run_id = ? AND artist = ? AND tick_at < ?'
+    sql = (
+        'SELECT value_id FROM index_values '
+        'WHERE run_id = ? AND artist = ? AND tick_at < ?'
+    )
     params = [run_id, artist, to_iso(before_tick)]
     if before_value_id is not None:
         sql += ' AND value_id < ?'

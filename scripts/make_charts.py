@@ -37,14 +37,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _run_id(store: Store, mode: str, formula_id: str) -> int:
     row = store.conn.execute(
-        'SELECT run_id FROM runs WHERE mode = ? AND formula_id = ? ORDER BY run_id LIMIT 1',
+        'SELECT run_id FROM runs WHERE mode = ? AND formula_id = ? ORDER BY run_id '
+        'LIMIT 1',
         (mode, formula_id),
     ).fetchone()
     if row is None:
         raise SystemExit(
             f'no {mode} run for {formula_id} in the database. Run first:\n'
             '  uv run index run --fresh --days 7 --faults config/faults_demo.yaml '
-            '--shadow prompt_ema_v1'
+            '--shadow baseline_ema_v1'
         )
     return row[0]
 
@@ -52,7 +53,8 @@ def _run_id(store: Store, mode: str, formula_id: str) -> int:
 def _series(store: Store, run_id: int, artist: str, start: str, end: str) -> list:
     return store.conn.execute(
         'SELECT value_id, tick_at, value, status FROM index_values '
-        'WHERE run_id = ? AND artist = ? AND tick_at >= ? AND tick_at <= ? AND revision = 0 '
+        'WHERE run_id = ? AND artist = ? AND tick_at >= ? AND tick_at <= ? AND '
+        'revision = 0 '
         'ORDER BY tick_at',
         (run_id, artist, start, end),
     ).fetchall()
@@ -117,7 +119,7 @@ def _status_spans(times: list, statuses: list, wanted: str) -> list:
 
 
 def _outage_chart(store: Store, artist: str, path: str):
-    run_id = _run_id(store, 'LIVE', 'prompt_v1')
+    run_id = _run_id(store, 'LIVE', 'baseline_v1')
     rows = _series(store, run_id, artist, '2026-12-02T07:00:00Z', '2026-12-02T15:00:00Z')
     times = []
     guarded = []
@@ -161,14 +163,22 @@ def _outage_chart(store: Store, artist: str, path: str):
     top = axis.get_ylim()[1]
     if carried:
         axis.text(
-            carried[0][0], top, ' carried\n (flagged)', fontsize=8.5, color=_INK_SECONDARY,
+            carried[0][0],
+            top,
+            ' carried\n (flagged)',
+            fontsize=8.5,
+            color=_INK_SECONDARY,
             va='top',
-        )  # fmt: skip
+        )
     if halted:
         axis.text(
-            halted[0][0], top, ' halted: no value published', fontsize=8.5,
-            color=_INK_SECONDARY, va='top',
-        )  # fmt: skip
+            halted[0][0],
+            top,
+            ' halted: no value published',
+            fontsize=8.5,
+            color=_INK_SECONDARY,
+            va='top',
+        )
     _style(
         axis,
         'A 2.5-hour Reddit outage: wrong numbers versus no numbers',
@@ -183,14 +193,14 @@ def _outage_chart(store: Store, artist: str, path: str):
 
 
 def _formula_chart(store: Store, artist: str, path: str):
-    baseline = _run_id(store, 'LIVE', 'prompt_v1')
-    smoothed = _run_id(store, 'SHADOW', 'prompt_ema_v1')
+    baseline = _run_id(store, 'LIVE', 'baseline_v1')
+    smoothed = _run_id(store, 'SHADOW', 'baseline_ema_v1')
     start = '2026-12-03T12:00:00Z'
     end = '2026-12-07T00:00:00Z'
     figure, axis = plt.subplots(figsize=(10, 4.6), dpi=160)
     labels = (
-        (baseline, _BLUE, 'prompt_v1: baseline'),
-        (smoothed, _ORANGE, 'prompt_ema_v1: 12-hour half-life'),
+        (baseline, _BLUE, 'baseline_v1'),
+        (smoothed, _ORANGE, 'baseline_ema_v1: 12-hour half-life'),
     )
     for run_id, color, label in labels:
         times = []
@@ -207,9 +217,13 @@ def _formula_chart(store: Store, artist: str, path: str):
     finish = jump + datetime.timedelta(hours=18)
     axis.axvspan(jump, finish, color=_AXIS, alpha=0.22, linewidth=0)
     axis.text(
-        jump, axis.get_ylim()[1], ' breakout: activity x4 for 18 hours', fontsize=8.5,
-        color=_INK_SECONDARY, va='top',
-    )  # fmt: skip
+        jump,
+        axis.get_ylim()[1],
+        ' breakout: activity x4 for 18 hours',
+        fontsize=8.5,
+        color=_INK_SECONDARY,
+        va='top',
+    )
     _style(
         axis,
         'Two formula versions on identical inputs',

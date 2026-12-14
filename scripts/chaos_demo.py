@@ -2,7 +2,6 @@ import argparse
 import os
 import posixpath
 import signal
-import sqlite3
 import subprocess
 import sys
 import time
@@ -30,24 +29,17 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv[1:])
 
 
-def _pid_of(db: str, name: str) -> int | None:
-    connection = sqlite3.connect(db, timeout=5)
-    row = connection.execute(
+def _kill(db: str, name: str):
+    store = Store(db)
+    row = store.conn.execute(
         'SELECT pid FROM processes WHERE name = ? AND heartbeat_at IS NOT NULL', (name,)
     ).fetchone()
-    connection.close()
-    if row is None:
-        return None
-    return row[0]
-
-
-def _kill(db: str, name: str):
-    pid = _pid_of(db, name)
-    if pid is None:
+    store.close()
+    try:
+        os.kill(row[0], signal.SIGKILL)
+        print(f'--- killed {name} (pid {row[0]}) with SIGKILL')
+    except (TypeError, ProcessLookupError):
         print(f'--- {name} is not running, nothing to kill')
-        return
-    os.kill(pid, signal.SIGKILL)
-    print(f'--- killed {name} (pid {pid}) with SIGKILL')
 
 
 def _main(args: argparse.Namespace) -> int:
@@ -73,17 +65,21 @@ def _main(args: argparse.Namespace) -> int:
     ]
     print('--- starting two collectors and a publisher')
     process = subprocess.Popen(command, stderr=subprocess.DEVNULL)
-    time.sleep(8)
-    _kill(db, 'collector-1')
-    time.sleep(6)
-    _kill(db, 'publisher-1')
-    time.sleep(6)
-    store = Store(db)
-    print('--- status while running')
-    print(format_status(store, open_clock(store)))
-    store.close()
-    print('--- waiting for the run to finish')
-    code = process.wait()
+    try:
+        time.sleep(8)
+        _kill(db, 'collector-1')
+        time.sleep(6)
+        _kill(db, 'publisher-1')
+        time.sleep(6)
+        store = Store(db)
+        print('--- status while running')
+        print(format_status(store, open_clock(store)))
+        store.close()
+        print('--- waiting for the run to finish')
+        code = process.wait()
+    finally:
+        if process.poll() is None:
+            process.terminate()
 
     store = Store(db)
     print('--- replay of every published value')
@@ -96,8 +92,10 @@ def _main(args: argparse.Namespace) -> int:
             f'{result.snapshot_mismatches} snapshot mismatches'
         )
     ticks = store.conn.execute(
-        'SELECT COUNT(DISTINCT tick_at), MIN(tick_at), MAX(tick_at) FROM index_values'
+        'SELECT COUNT(DISTINCT tick_at), MIN(tick_at), MAX(tick_at), COUNT(*) '
+        'FROM index_values'
     ).fetchone()
+    artists = len(load_config('config').artists)
     expected = 0
     if ticks[0]:
         span = store.conn.execute(
@@ -108,7 +106,8 @@ def _main(args: argparse.Namespace) -> int:
     print(f'--- ticks published: {ticks[0]} from {ticks[1]} to {ticks[2]}')
     print(f'--- ticks expected on a 15-minute grid over that span: {expected}')
     store.close()
-    if code != 0 or mismatches != 0 or ticks[0] != expected:
+    complete = ticks[0] == expected and ticks[3] == expected * artists
+    if code != 0 or mismatches != 0 or not complete:
         print('--- FAILED')
         return 1
     print('--- nothing lost, nothing repeated, every value recomputed exactly')

@@ -40,10 +40,9 @@ class Clock:
     def speed(self) -> float:
         return 1.0
 
-    # The time to write on a row that is being committed. In a live run this is a fresh
-    # reading, so a slow fetch cannot make a row claim it was available earlier than it
-    # was. Call it inside the write transaction: the database's write lock then orders
-    # the stamps of all processes. In a simulated run it is simply the current time.
+    # The time to write on a row being committed: a fresh reading in a live run, so a
+    # slow fetch cannot backdate a row. Called inside the write transaction, so the
+    # database write lock orders the stamps of all processes.
     def stamp(self) -> datetime.datetime:
         if self._live:
             self.measure_time(self.wall_time())
@@ -61,10 +60,8 @@ class Clock:
         return self.system_time().replace(microsecond=0)
 
 
-# Real time, sped up. clock_origin is the clock time at the real moment real_origin, and
-# the clock then runs `speed` times faster than real time. Processes built from the same
-# three values read the same time, so several of them can run a simulated day in
-# minutes while still being separate, concurrent processes.
+# Real time, sped up. Processes built from the same three values read the same time,
+# so separate processes can run a simulated day in minutes.
 class ScaledClock(Clock):
     def __init__(
         self,
@@ -208,12 +205,12 @@ class Runtime:
 
     def run(self):
         self._running = True
-        if self._mode == Mode.LIVE:
-            self._clock.measure_time(self._clock.wall_time())
-
         try:
             while self._running:
-                # The run covers [start, end_time): nothing at end_time itself is executed.
+                if self._mode == Mode.LIVE:
+                    self._clock.measure_time(self._clock.wall_time())
+                # The run covers [start, end_time): nothing at end_time itself is
+                # executed.
                 if self._clock.now >= self._end_time:
                     break
 
@@ -226,7 +223,6 @@ class Runtime:
 
                 if self._mode == Mode.LIVE:
                     time.sleep(self._sleep_seconds)
-                    self._clock.measure_time(self._clock.wall_time())
                     continue
 
                 wake = self._earliest_wake()
@@ -234,7 +230,8 @@ class Runtime:
                     self._clock.measure_time(self._end_time)
                     break
                 if wake <= self._clock.now:
-                    # A process says it has work now but did none. Stop instead of spinning.
+                    # A process says it has work now but did none. Stop instead of
+                    # spinning.
                     _logger.error('no progress at %s, stopping', self._clock.now)
                     break
                 self._clock.measure_time(wake)

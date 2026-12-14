@@ -5,7 +5,6 @@ description = "Multi-cadence attention index pipeline: collect, compute, publish
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "pyyaml>=6.0",
-    "matplotlib>=3.9",
     "websockets>=17.4",
 ]
 
@@ -14,6 +13,7 @@ index = "attention_index.cli:main"
 
 [dependency-groups]
 dev = [
+    "matplotlib>=3.9",
     "pytest>=8.0",
     "ruff>=0.6",
 ]
@@ -33,3 +33,6 @@ line-length = 90
 
 [tool.ruff.format]
 quote-style = "single"
+
+[tool.ruff.lint]
+extend-select = ["E501"]

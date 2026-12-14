@@ -101,9 +101,8 @@ class Publisher:
                     )
                 )
             if write_feeds:
-                # Every live run, not only this one: a value that was committed just
-                # before a crash may belong to the run of a formula that has since been
-                # replaced, and it must still reach the feed, in value_id order.
+                # Every run of this feed, not only this one: a value stored just before
+                # a crash may belong to a formula that has since been replaced.
                 self.catch_up()
         return result
 
@@ -114,7 +113,7 @@ class Publisher:
         function: FormulaFunction,
         artist: str,
         tick_at: datetime.datetime,
-        live: bool,
+        write_feeds: bool,
     ) -> IndexTick:
         existing = self._store.conn.execute(
             'SELECT value_id FROM index_values '
@@ -138,10 +137,11 @@ class Publisher:
         )
         # The commit point. Everything after this line can be redone from the database.
         try:
-            written = self._database.write(tick)
+            with self._store.transaction():
+                tick = tick._replace(published_at=self._clock.stamp())
+                written = self._database.write(tick)
         except sqlite3.IntegrityError:
-            # Another publisher stored this tick between the check above and the write.
-            # The database allows one value per run, artist and tick; theirs stands.
+            # Another publisher stored this tick first. One value per tick: theirs stands.
             stored = self._store.conn.execute(
                 'SELECT value_id FROM index_values '
                 'WHERE run_id = ? AND artist = ? AND tick_at = ? AND revision = 0',
@@ -150,7 +150,7 @@ class Publisher:
             if stored is None:
                 raise
             return read_tick(self._store, stored[0])
-        if live:
+        if write_feeds:
             self._alert_on_change(written)
         # Return the stored form, so a repeated call returns an identical tick.
         return read_tick(self._store, written.value_id)
@@ -174,25 +174,17 @@ class Publisher:
                 f'(run {tick.run_id}): status {tick.status.value}'
             )
 
-    # Brings every feed up to date from the database: each row above the feed's
-    # last_value_id is sent, in value_id order. Feed writes always go through here, so a
-    # crash or a failed feed write leaves a gap that the next call fills, never a hole.
-    #
-    # With a run_id only that run is sent. Without one, every run is sent except those
-    # recorded in the runs table as SHADOW or BACKTEST.
-    def catch_up(self, run_id: int | None = None) -> int:
+    # Sends every stored value above the feed's last_value_id, in value_id order. All
+    # feed writes go through here, so a crash between storing and sending leaves a gap
+    # that the next call fills, never a hole.
+    def catch_up(self) -> int:
         sent = 0
         for feed in self._feeds:
-            sql = 'SELECT value_id FROM index_values WHERE value_id > ?'
-            params = [feed.last_value_id]
-            if run_id is not None:
-                sql += ' AND run_id = ?'
-                params.append(run_id)
-            else:
-                sql += ' AND run_id NOT IN (SELECT run_id FROM runs WHERE mode != ?)'
-                params.append(self._feed_mode.value)
-            sql += ' ORDER BY value_id'
-            rows = self._store.conn.execute(sql, params).fetchall()
+            rows = self._store.conn.execute(
+                'SELECT value_id FROM index_values WHERE value_id > ? AND run_id NOT IN '
+                '(SELECT run_id FROM runs WHERE mode != ?) ORDER BY value_id',
+                (feed.last_value_id, self._feed_mode.value),
+            ).fetchall()
             for row in rows:
                 feed.write(read_tick(self._store, row[0]))
                 sent += 1
@@ -200,8 +192,6 @@ class Publisher:
 
     # A correction. The original row is never changed: the tick is recomputed from the
     # current snapshot at its original tick_at and stored as a new row that points back.
-    # spec and function default to the ones this publisher last used for the run; pass
-    # them when the correction is a formula fix or after a restart.
     def revise(
         self,
         value_id: int,
@@ -252,5 +242,5 @@ class Publisher:
         )
         written = self._database.write(tick)
         if write_feeds:
-            self.catch_up(original.run_id)
+            self.catch_up()
         return read_tick(self._store, written.value_id)

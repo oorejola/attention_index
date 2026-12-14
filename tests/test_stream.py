@@ -249,7 +249,8 @@ def test_stream_counts_seed_plus_new_posts_and_expires_old_ones(tmp_path):
 
     # Each emit stored what was new, so the count can be rebuilt from raw responses.
     rows = world.store.conn.execute(
-        "SELECT payload_json FROM raw_responses WHERE artist = 'bad_bunny' ORDER BY raw_id"
+        "SELECT payload_json FROM raw_responses WHERE artist = 'bad_bunny' ORDER BY "
+        'raw_id'
     ).fetchall()
     assert len(json.loads(rows[0][0])['posts']) == 2
     assert len(json.loads(rows[1][0])['new_posts']) == 1

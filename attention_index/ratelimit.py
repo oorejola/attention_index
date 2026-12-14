@@ -171,10 +171,10 @@ class SourceGate:
         return min(self._capacity, row[0] + elapsed * self._refill_per_second)
 
     def acquire(self, kind: str):
-        now = self._clock.now
         source_id = self._source.source_id
-        window_start = quota_window_start(now, self._source.quota_reset_utc_hour)
         with self._store.transaction():
+            now = self._clock.stamp()
+            window_start = quota_window_start(now, self._source.quota_reset_utc_hour)
             limit = self._source.quotas.get(kind)
             used = 0
             if limit is not None:
@@ -196,7 +196,8 @@ class SourceGate:
             )
             if limit is not None:
                 self._store.conn.execute(
-                    'INSERT OR REPLACE INTO quota_usage (source, kind, window_start, used) '
+                    'INSERT OR REPLACE INTO quota_usage (source, kind, window_start, '
+                    'used) '
                     'VALUES (?, ?, ?, ?)',
                     (source_id, kind, to_iso(window_start), used + 1),
                 )

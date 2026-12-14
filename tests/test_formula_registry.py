@@ -38,13 +38,13 @@ def _register_shipped(store, config=None) -> dict:
     for spec in load_all('formulas'):
         by_id[spec.formula_id] = spec
     # Parents first.
-    for formula_id in ('prompt_v1', 'prompt_ema_v1', 'prompt_weights_v2'):
+    for formula_id in ('baseline_v1', 'baseline_ema_v1', 'baseline_weights_v2'):
         register(store, by_id[formula_id], NOW, live=True, config=config)
     return by_id
 
 
 def _v1_variant(**changes):
-    v1 = load_spec('formulas/prompt_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
     fields = {
         'formula_id': v1.formula_id,
         'function': v1.function,
@@ -62,7 +62,7 @@ def test_load_all_returns_the_shipped_formulas_sorted_by_id():
     ids = []
     for spec in specs:
         ids.append(spec.formula_id)
-    assert ids == ['prompt_ema_v1', 'prompt_v1', 'prompt_weights_v2']
+    assert ids == ['baseline_ema_v1', 'baseline_v1', 'baseline_weights_v2']
     v1 = specs[1]
     assert v1.function == WEIGHTED_LOG_PATH
     assert v1.code_version == resolve_function(WEIGHTED_LOG_PATH).code_version
@@ -71,9 +71,9 @@ def test_load_all_returns_the_shipped_formulas_sorted_by_id():
         'weights': {'youtube_views': 0.5, 'reddit_posts': 0.3, 'spotify_followers': 0.2},
     }
     assert v1.parent_id is None
-    assert specs[0].parent_id == 'prompt_v1'
+    assert specs[0].parent_id == 'baseline_v1'
     assert specs[0].params['half_life_hours'] == 12
-    assert specs[2].parent_id == 'prompt_v1'
+    assert specs[2].parent_id == 'baseline_v1'
     assert len({specs[0].formula_hash, specs[1].formula_hash, specs[2].formula_hash}) == 3
 
 
@@ -87,14 +87,14 @@ def test_resolve_function():
 
 
 def test_hash_ignores_notes_author_parent_and_formatting(tmp_path):
-    v1 = load_spec('formulas/prompt_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
     assert _v1_variant(notes='something else').formula_hash == v1.formula_hash
     assert _v1_variant(author='someone').formula_hash == v1.formula_hash
-    assert _v1_variant(formula_id='other', parent_id='prompt_v1').formula_hash == (
+    assert _v1_variant(formula_id='other', parent_id='baseline_v1').formula_hash == (
         v1.formula_hash
     )
     # Same content, different key order, number spelling, layout and comments.
-    path = tmp_path / 'prompt_v1.yaml'
+    path = tmp_path / 'baseline_v1.yaml'
     path.write_text(
         '# reformatted\n'
         'notes: "not the same notes"\n'
@@ -102,13 +102,13 @@ def test_hash_ignores_notes_author_parent_and_formatting(tmp_path):
         'params: {weights: {spotify_followers: 0.20, reddit_posts: 0.3, '
         'youtube_views: 0.5}, scale: 100.0}\n'
         'function: attention_index.formulas.WEIGHTED_LOG\n'
-        'id: prompt_v1\n'
+        'id: baseline_v1\n'
     )
     assert load_spec(str(path)).formula_hash == v1.formula_hash
 
 
 def test_hash_changes_with_any_param_function_or_code_version():
-    v1 = load_spec('formulas/prompt_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
     function = resolve_function(v1.function)
     assert v1.formula_hash == formula_hash(
         function.name, function.code_version, v1.params
@@ -128,7 +128,7 @@ def test_hash_changes_with_any_param_function_or_code_version():
 
 
 def test_register_is_a_dry_run_by_default(store):
-    v1 = load_spec('formulas/prompt_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
     result = register(store, v1, NOW)
     assert result.action == 'insert'
     assert result.live is False
@@ -136,33 +136,33 @@ def test_register_is_a_dry_run_by_default(store):
     assert _count(store) == 0
     assert store.conn.in_transaction is False
     with pytest.raises(FormulaNotFoundError):
-        get_spec(store, 'prompt_v1')
+        get_spec(store, 'baseline_v1')
 
 
 def test_dry_run_inside_an_open_transaction_keeps_the_callers_writes(store):
-    v1 = load_spec('formulas/prompt_v1.yaml')
-    v2 = load_spec('formulas/prompt_weights_v2.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
+    v2 = load_spec('formulas/baseline_weights_v2.yaml')
     with store.transaction():
         register(store, v1, NOW, live=True)
         assert register(store, v2, NOW).action == 'insert'
     ids = []
     for spec in list_specs(store):
         ids.append(spec.formula_id)
-    assert ids == ['prompt_v1']
+    assert ids == ['baseline_v1']
 
 
 def test_register_live_round_trips(store):
-    v1 = load_spec('formulas/prompt_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
     result = register(store, v1, NOW, live=True)
     assert result.action == 'insert'
     assert result.live is True
-    assert get_spec(store, 'prompt_v1') == v1
+    assert get_spec(store, 'baseline_v1') == v1
     row = store.conn.execute('SELECT created_at FROM formulas').fetchone()
     assert row[0] == '2026-12-01T12:00:00Z'
 
 
 def test_registering_the_same_spec_again_is_a_noop(store):
-    v1 = load_spec('formulas/prompt_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
     register(store, v1, NOW, live=True)
     later = utc(2026, 12, 2)
     for live in (True, False):
@@ -170,14 +170,14 @@ def test_registering_the_same_spec_again_is_a_noop(store):
         assert again.action == 'unchanged'
     assert _count(store) == 1
     # The stored row is untouched, including its notes and creation time.
-    assert get_spec(store, 'prompt_v1') == v1
+    assert get_spec(store, 'baseline_v1') == v1
     row = store.conn.execute('SELECT created_at FROM formulas').fetchone()
     assert row[0] == '2026-12-01T12:00:00Z'
 
 
 @pytest.mark.parametrize('live', [True, False])
 def test_registering_an_existing_id_with_a_changed_param_raises(store, live):
-    v1 = load_spec('formulas/prompt_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
     register(store, v1, NOW, live=True)
     weights = dict(v1.params['weights'])
     weights['reddit_posts'] = 0.25
@@ -186,25 +186,25 @@ def test_registering_an_existing_id_with_a_changed_param_raises(store, live):
         FormulaChangedError, match=r'weights\.reddit_posts: 0\.3 -> 0\.25'
     ):
         register(store, changed, NOW, live=live)
-    assert get_spec(store, 'prompt_v1') == v1
+    assert get_spec(store, 'baseline_v1') == v1
     assert _count(store) == 1
 
 
 def test_formulas_table_rejects_direct_update_and_delete(store):
-    register(store, load_spec('formulas/prompt_v1.yaml'), NOW, live=True)
+    register(store, load_spec('formulas/baseline_v1.yaml'), NOW, live=True)
     with pytest.raises(sqlite3.IntegrityError, match='append-only'):
         store.conn.execute(
-            "UPDATE formulas SET config_json = '{}' WHERE formula_id = 'prompt_v1'"
+            "UPDATE formulas SET config_json = '{}' WHERE formula_id = 'baseline_v1'"
         )
     with pytest.raises(sqlite3.IntegrityError, match='append-only'):
-        store.conn.execute("DELETE FROM formulas WHERE formula_id = 'prompt_v1'")
-    assert get_spec(store, 'prompt_v1') == load_spec('formulas/prompt_v1.yaml')
+        store.conn.execute("DELETE FROM formulas WHERE formula_id = 'baseline_v1'")
+    assert get_spec(store, 'baseline_v1') == load_spec('formulas/baseline_v1.yaml')
 
 
 def test_register_validates(store, config):
-    v1 = load_spec('formulas/prompt_v1.yaml')
-    with pytest.raises(FormulaValidationError, match="parent 'prompt_v1'"):
-        register(store, load_spec('formulas/prompt_weights_v2.yaml'), NOW, live=True)
+    v1 = load_spec('formulas/baseline_v1.yaml')
+    with pytest.raises(FormulaValidationError, match="parent 'baseline_v1'"):
+        register(store, load_spec('formulas/baseline_weights_v2.yaml'), NOW, live=True)
 
     bad_weight = _v1_variant(params={'scale': 100, 'weights': {'reddit_posts': 'high'}})
     with pytest.raises(FormulaValidationError, match='reddit_posts'):
@@ -236,32 +236,35 @@ def test_register_validates(store, config):
 def test_shipped_formulas_register_against_the_config(store, config):
     by_id = _register_shipped(store, config)
     assert list_specs(store) == [
-        by_id['prompt_ema_v1'],
-        by_id['prompt_v1'],
-        by_id['prompt_weights_v2'],
+        by_id['baseline_ema_v1'],
+        by_id['baseline_v1'],
+        by_id['baseline_weights_v2'],
     ]
 
 
 def test_lineage_of_the_shipped_formulas(store):
     by_id = _register_shipped(store)
-    assert lineage(store, 'prompt_v1') == [by_id['prompt_v1']]
-    assert lineage(store, 'prompt_weights_v2') == [
-        by_id['prompt_weights_v2'],
-        by_id['prompt_v1'],
+    assert lineage(store, 'baseline_v1') == [by_id['baseline_v1']]
+    assert lineage(store, 'baseline_weights_v2') == [
+        by_id['baseline_weights_v2'],
+        by_id['baseline_v1'],
     ]
-    assert lineage(store, 'prompt_ema_v1') == [by_id['prompt_ema_v1'], by_id['prompt_v1']]
+    assert lineage(store, 'baseline_ema_v1') == [
+        by_id['baseline_ema_v1'],
+        by_id['baseline_v1'],
+    ]
     with pytest.raises(FormulaNotFoundError):
         lineage(store, 'nope')
 
 
 def test_diff_specs_of_the_shipped_formulas():
-    v1 = load_spec('formulas/prompt_v1.yaml')
-    v2 = load_spec('formulas/prompt_weights_v2.yaml')
-    ema = load_spec('formulas/prompt_ema_v1.yaml')
+    v1 = load_spec('formulas/baseline_v1.yaml')
+    v2 = load_spec('formulas/baseline_weights_v2.yaml')
+    ema = load_spec('formulas/baseline_ema_v1.yaml')
 
     assert diff_specs(v1, v2) == {
-        'from': 'prompt_v1',
-        'to': 'prompt_weights_v2',
+        'from': 'baseline_v1',
+        'to': 'baseline_weights_v2',
         'same_hash': False,
         'function': None,
         'code_version': None,
@@ -271,8 +274,8 @@ def test_diff_specs_of_the_shipped_formulas():
         },
     }
     assert diff_specs(v1, ema) == {
-        'from': 'prompt_v1',
-        'to': 'prompt_ema_v1',
+        'from': 'baseline_v1',
+        'to': 'baseline_ema_v1',
         'same_hash': False,
         'function': {
             'old': 'attention_index.formulas.WEIGHTED_LOG',
@@ -292,7 +295,7 @@ def test_diff_specs_of_the_shipped_formulas():
         'new': '2',
     }
     assert registry.format_diff(diff_specs(v1, v2)) == (
-        'prompt_v1 -> prompt_weights_v2\n'
+        'baseline_v1 -> baseline_weights_v2\n'
         '  weights.reddit_posts: 0.3 -> 0.2\n'
         '  weights.spotify_followers: 0.2 -> 0.3'
     )

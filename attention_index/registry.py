@@ -201,7 +201,8 @@ def _validate_params(spec: FormulaSpec):
                 )
             if not _is_number(weights[metric]):
                 raise FormulaValidationError(
-                    f"{prefix}: weight for '{metric}' is not a number: {weights[metric]!r}"
+                    f"{prefix}: weight for '{metric}' is not a number: "
+                    f'{weights[metric]!r}'
                 )
     if 'scale' in params and not _is_number(params['scale']):
         raise FormulaValidationError(f"{prefix}: 'scale' is not a number")
@@ -238,7 +239,8 @@ def validate_spec(spec: FormulaSpec, config: Config | None = None) -> FormulaFun
         for metric in sorted(required):
             if metric not in known:
                 raise FormulaValidationError(
-                    f"{prefix}: metric '{metric}' is not produced by any configured source"
+                    f"{prefix}: metric '{metric}' is not produced by any configured "
+                    f'source'
                 )
     return function
 
@@ -281,12 +283,14 @@ def register(
             return RegisterResult('unchanged', live, _spec_from_row(existing))
         if spec.parent_id is not None and _find_row(store, spec.parent_id) is None:
             raise FormulaValidationError(
-                f"formula '{spec.formula_id}': parent '{spec.parent_id}' is not registered"
+                f"formula '{spec.formula_id}': parent '{spec.parent_id}' is not "
+                f'registered'
             )
         # A savepoint, so that a dry run also works inside a caller's open transaction.
         conn.execute('SAVEPOINT register_formula')
         conn.execute(
-            f'INSERT INTO formulas ({_FORMULA_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            f'INSERT INTO formulas ({_FORMULA_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, '
+            f'?, ?)',
             (
                 spec.formula_id,
                 spec.formula_hash,

@@ -1,0 +1,12 @@
+id: live_ema_v1
+parent: live_v1
+function: attention_index.formulas.WEIGHTED_LOG_EMA
+params:
+  scale: 100
+  weights:
+    youtube_channel_views: 0.3
+    bluesky_posts: 0.3
+    wikipedia_views: 0.25
+    deezer_fans: 0.15
+  half_life_hours: 2
+notes: live_v1 smoothed with an exponential moving average, half-life 2 hours.
