@@ -1,27 +1,28 @@
 # Attention Index Pipeline
 
 A small, working data system for a tradable index built from sources that update at
-different speeds. It collects three inputs per artist, computes an index, publishes a value
-every 15 minutes, and can reproduce any value it has ever published.
+different speeds. It collects several inputs per artist, each on its own schedule,
+computes an index, publishes a value every 15 minutes, and can reproduce any value it
+has ever published.
+
+![24 hours of real data: official, indicative and shadow values](docs/live.png)
+
+The chart is 24 hours on real data from four free sources, run as separate collector
+and publisher processes. It published 96 of 96 ticks per artist on time, with no process
+restarts and zero replay mismatches in 4,896 values, through two YouTube outages and a
+stream stall ([details](#a-24-hour-run-on-real-data)).
+
+The design answers three questions:
+
+- **How are sources on different schedules lined up in time?** One rule decides which
+  data counts at each tick, and live publishing, backtests and replay all use it.
+- **What happens when collection fails?** The last good value is carried with a flag,
+  then publishing stops. A failure is never stored or published as zero.
+- **How is a formula changed safely?** A formula is a config file plus a pure function.
+  A candidate runs beside the live one on the same inputs before anything is switched.
 
 **The default run uses synthetic, seeded data, and no test calls an external API.**
-A separate live profile runs the same pipeline on four free real sources. Over 24 hours
-of real data it published 96 of 96 ticks per artist on time, with no process restarts
-and zero replay mismatches in 4,896 values, through two YouTube outages and a stream
-stall ([details](#a-24-hour-run-on-real-data)).
-
-![Reddit outage: naive pipeline against this one](docs/outage.png)
-
-When a source goes down, a naive pipeline keeps publishing and the index falls about 150
-points on a number that is wrong. This pipeline carries the last good value forward
-with a flag, stops publishing when that value is too old to trust, and resumes when the
-source returns. A failed collection is never stored as zero: the database rejects it.
-
-![Two formula versions on the same inputs](docs/formulas.png)
-
-Changing the formula is a config file. A candidate runs in shadow (computed and stored
-beside the live formula, not published) on exactly the same inputs, so the two can be
-compared before anything is switched.
+The live profile runs the same pipeline code on real sources.
 
 ## The problem
 
@@ -53,7 +54,7 @@ uv run index run --fresh --days 7 --faults config/faults_demo.yaml \
 uv run index replay                             # recompute every published value
 uv run index explain charli_xcx 2026-12-02T10:15:00Z   # trace one value to its inputs
 uv run index runs                               # formulas, promotions and runs
-uv run python3 -m scripts.make_charts           # regenerate the two charts above
+uv run python3 -m scripts.make_charts           # regenerate the outage and formula charts
 
 # The same pipeline as separate processes: two collectors and a publisher, on a clock
 # running 600 times faster than real time. Six simulated hours in about 40 seconds.
@@ -108,7 +109,32 @@ on one page, with the file that implements each part.
 
 ## Three questions the design answers
 
-### 1. What happens when collection fails or hits a rate limit?
+### 1. How are sources on different schedules lined up in time?
+
+Sources do not need to be collected at the same moment. What must be fixed is the rule for
+which data counts at tick time `T`. Every observation carries three timestamps: when it
+was due, the moment it describes, and when it became available. There is one rule:
+
+> For each input, use the latest usable observation that describes a moment at or before
+> `T` and became available strictly before `T`.
+
+Live publishing, shadow runs, replay and backtests all read through this one function.
+That matters most in backtests: a backtest that uses data which had not arrived yet looks
+better than live trading ever could. Here a backtest over a past period returns the live
+values exactly, and a test proves it.
+
+The publisher never waits for a slow source. A late result is used at the next tick, and a
+published value is never edited. A correction is a new revision that points at the
+original.
+
+### 2. What happens when collection fails or hits a rate limit?
+
+![Reddit outage: naive pipeline against this one](docs/outage.png)
+
+When a source goes down, a naive pipeline keeps publishing and the index falls about 150
+points on a number that is wrong. This pipeline carries the last good value forward
+with a flag, stops publishing when that value is too old to trust, and resumes when the
+source returns. A failed collection is never stored as zero: the database rejects it.
 
 Each source has its own token-bucket limiter and a daily quota that is saved to the
 database and checked before every call, so a restart cannot overspend it. Failures are
@@ -132,25 +158,13 @@ flagged `CARRIED`. Past a per-source age limit the tick is `HALTED` and no value
 published. The other inputs are never reweighted: that would change the formula, and the
 index would move because a job failed, not because attention changed.
 
-### 2. How are sources on different schedules lined up in time?
-
-Sources do not need to be collected at the same moment. What must be fixed is the rule for
-which data counts at tick time `T`. Every observation carries three timestamps: when it
-was due, the moment it describes, and when it became available. There is one rule:
-
-> For each input, use the latest usable observation that describes a moment at or before
-> `T` and became available strictly before `T`.
-
-Live publishing, shadow runs, replay and backtests all read through this one function.
-That matters most in backtests: a backtest that uses data which had not arrived yet looks
-better than live trading ever could. Here a backtest over a past period returns the live
-values exactly, and a test proves it.
-
-The publisher never waits for a slow source. A late result is used at the next tick, and a
-published value is never edited. A correction is a new revision that points at the
-original.
-
 ### 3. How are formula changes tested and tracked?
+
+![Two formula versions on the same inputs](docs/formulas.png)
+
+Changing the formula is a config file. A candidate runs in shadow (computed and stored
+beside the live formula, not published) on exactly the same inputs, so the two can be
+compared before anything is switched.
 
 A formula is a pure function plus a config file. It cannot fetch data, read a clock or
 write to storage.
@@ -278,11 +292,10 @@ pure `metrics_from_payload` parser) plus one config block.
 
 ### A 24-hour run on real data
 
-![24 hours of real data: official, indicative and shadow values](docs/live.png)
-
 Two collectors and one publisher ran as separate processes for 24 hours (2026-12-14
 00:22 UTC onwards), with Bluesky read from its stream and `live_ema_v1` in shadow.
-Nothing was injected; the shaded spans are real source failures.
+Nothing was injected; the shaded spans in the chart at the top of this page are real
+source failures.
 [docs/live.gif](docs/live.gif) replays the day as an animation.
 
 | | Result |
@@ -300,7 +313,7 @@ uv run index --profile stream --db out/real_24h.db up --fresh --hours 24 \
     --collectors 2 --shadow live_ema_v1 --feed published_real_24h
 uv run python3 -m scripts.check_run --db out/real_24h.db --feed published_real_24h \
     --config config/live --sources sources_stream.yaml
-uv run python3 -m scripts.make_live_chart --db out/real_24h.db    # the chart above
+uv run python3 -m scripts.make_live_chart --db out/real_24h.db    # the chart at the top
 ```
 
 `scripts/check_run.py` checks a finished or running database: every tick present once,
