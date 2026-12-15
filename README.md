@@ -5,7 +5,11 @@ collects counts from several websites, each on its own schedule, combines them i
 one number, and publishes that number every 15 minutes. It can also recompute any
 number it has ever published and get the same result.
 
-![24 hours of real data: official, indicative and shadow values](docs/live.png)
+![A replay of 24 hours of real data: the index for each artist, minute by minute](docs/live.gif)
+
+*A replay of the 24-hour run on real data. The line is the one-minute value, the
+steps are the official value every 15 minutes, and the dot turns amber while a
+value is carried.*
 
 ## Results
 
@@ -207,6 +211,9 @@ flowchart TD
     V -. "replay recomputes every value" .-> SN
 ```
 
+*What happens to the data, step by step. The stream source and the indicative feed are
+used only in the `stream` profile.*
+
 Collection and publication are separate. Collection writes observations to the
 database, and publication reads them. Nothing else passes between the two.
 
@@ -235,6 +242,8 @@ flowchart LR
     PB -- "index values" --> DB
     PB --> FEED["feeds"]
 ```
+
+*Which programs do those steps. Two collectors are shown; the default is one.*
 
 Running several processes creates four problems. Each has one solution.
 
@@ -333,8 +342,10 @@ response into numbers.
 Two collectors and one publisher ran as separate processes for 24 hours, starting
 2026-12-14 00:22 UTC. Bluesky was read from its live stream, and `live_ema_v1` (a
 smoothed version of the live formula) ran in shadow. No failures were added on
-purpose. The shaded spans in the chart at the top of this page are real source
-failures. [docs/live.gif](docs/live.gif) replays the day as an animation.
+purpose. The shaded spans in the chart below are real source failures. The
+animation at the top of this page replays the same day.
+
+![24 hours of real data: official, indicative and shadow values](docs/live.png)
 
 | | Result |
 |---|---|
@@ -351,7 +362,8 @@ uv run index --profile stream --db out/real_24h.db up --fresh --hours 24 \
     --collectors 2 --shadow live_ema_v1 --feed published_real_24h
 uv run python3 -m scripts.check_run --db out/real_24h.db --feed published_real_24h \
     --config config/live --sources sources_stream.yaml
-uv run python3 -m scripts.make_live_chart --db out/real_24h.db    # the chart at the top
+uv run python3 -m scripts.make_live_chart --db out/real_24h.db    # the chart above
+uv run python3 -m scripts.make_live_gif --db out/real_24h.db      # the animation at the top
 ```
 
 `scripts/check_run.py` checks a database during or after a run. It runs six checks:
