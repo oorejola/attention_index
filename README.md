@@ -269,30 +269,58 @@ live index levels are not comparable to the simulated ones.
 line names the class to load. A new source is one adapter file (a `fetch` method and a
 pure `metrics_from_payload` parser) plus one config block.
 
-### What the live runs showed
+### A 24-hour run on real data
 
-Three runs on 2026-12-12, three artists each: two hours of plain polling, then one hour
-each of polling with a late second fetch and of the Bluesky stream, side by side.
+![24 hours of real data: official, indicative and shadow values](docs/live.png)
 
-| | Polling | Polling + late fetch | Stream |
-|---|---|---|---|
-| Official ticks published | 24, all OK | 12, all OK | 12, all OK |
-| Indicative values (every minute) | none | none | 180, all OK |
-| Collection jobs failed or retried | 0 of 42 | 0 of 42 | 0 of 15 |
-| Rate limits hit, alerts raised | 0 | 0 | 0 |
-| Replay mismatches | 0 | 0 | 0 |
-| Age of the Bluesky input at a tick (median) | 170 s | 17 s | 5 s |
-| Age of the YouTube input at the top of the hour | about 5 min | about 30 s | about 30 s |
+Two collectors and one publisher ran as separate processes for 24 hours (2026-12-14
+00:22 UTC onwards), with Bluesky read from its stream and `live_ema_v1` in shadow.
+Nothing was injected; the shaded spans are real source failures.
 
-- **Every fetch finished within two seconds**, so a source can be read seconds before
-  a tick, not minutes.
+| | Result |
+|---|---|
+| Official ticks | 96 per artist, none missing, each published within a second of its time |
+| Tick status | 271 OK, 17 carried, 0 halted |
+| Indicative values (every minute) | 4,320: 4,027 OK, 293 carried |
+| Collection jobs | 149 done, 10 failed (all YouTube) |
+| Process restarts | 0 |
+| Replay mismatches | 0 of 4,896 values |
+| Input age at a tick (median) | Bluesky 6 s, YouTube 30 min, Deezer 11 h, Wikipedia 36 h |
+
+```bash
+uv run python3 -m scripts.check_run --db out/live_stream.db --feed published_stream \
+    --config config/live --sources sources_stream.yaml
+uv run python3 -m scripts.make_live_chart --db out/live_stream.db   # the chart above
+```
+
+`scripts/check_run.py` checks a finished or running database: every tick present once,
+replay, feed files equal to the database, nothing collected twice, every input available
+before its tick, and every official value recomputed from the raw payloads by code that
+does not use the engine. All six passed, and the check fails on a tampered copy.
+
+- **YouTube answered 503 twice**, for 45 and 60 minutes. Retries ran out, the circuit
+  breaker opened, and 14 ticks carried the last view count with a flag. The breaker
+  closed by itself when YouTube recovered.
+- **The Bluesky stream disconnected four times** and resumed each time with no tick
+  affected. Once it stalled and fell 87 seconds behind, and the one tick in that window
+  was carried, not computed from a short count.
+- **Most movement is Bluesky.** The 24-hour post count ranged from 46 to 77 for the
+  largest artist and 14 to 25 for the smallest, so one post moves the smallest artist's
+  index by 1 to 2 points. The largest single move (4.9 points) was three posts.
+- **Daily inputs arrive as steps.** Wikipedia views and Deezer fans updated once, late
+  in the run, and moved one artist 3.8 points in a single tick.
+- **Smoothing removes most of that.** Tick-to-tick volatility was 0.6 to 1.1 points for
+  `live_v1` and 0.1 to 0.2 for the shadow, at the cost of lagging real moves.
 - **The YouTube total is not a steady counter.** The feed lists the latest 15 uploads,
   so the total falls when a new upload pushes an old one out.
-- **Bluesky is a weak signal for these artists.** Under 80 posts a day each, so a
-  handful of posts moves the smallest artist's index, and the largest artist's count is
-  no higher than the second's.
-- **Stream and search counts differ by one to three posts.** The stream matches the
-  artist's name in the post text; what else the search matches is not established.
+
+A one-hour run the day before had faults injected. The collector holding the stream was
+killed and restarted within a second. The publisher was paused across a tick and
+published it 101 seconds late, from the inputs known at the tick time and not the newer
+ones that had arrived. A publisher killed four seconds before a tick still published it
+on time. Earlier runs compared collection settings: the median age of the Bluesky input
+at a tick was 170 s with plain polling, 17 s with a late second fetch and 5 s from the
+stream.
 
 ### Freshness
 
@@ -365,8 +393,8 @@ with whoever owns the formula.
   recompute the later ticks that depended on it.
 - **No anomaly detection.** Inputs are checked for shape and completeness, not for
   whether a value is plausible or produced by bots.
-- **Lightly run.** Live runs lasted hours, not days, and the carry-forward and halt
-  ages are reasoned defaults, not tuned.
+- **Lightly run.** The longest live run is 24 hours, with no halt and no publisher
+  takeover on real data, and the carry-forward and halt ages are reasoned defaults.
 
 ## Layout
 
