@@ -3,11 +3,12 @@
 This project builds an index of how much attention a music artist is getting. It
 collects counts from several websites, each on its own schedule, combines them into
 one number, and publishes that number every 15 minutes. It can also recompute any
-number it has ever published and get the same result.
+number it has ever published, from the inputs stored at the time, and get the same
+result. This check is called replay.
 
-![A replay of 24 hours of real data: the index for each artist, minute by minute](docs/live.gif)
+![An animation of 24 hours of real data: the index for each artist, minute by minute](docs/live.gif)
 
-*A replay of the 24-hour run on real data. The line is the one-minute value, the
+*An animation of the 24-hour run on real data. The line is the one-minute value, the
 steps are the official value every 15 minutes, and the dot turns amber while a
 value is carried.*
 
@@ -343,7 +344,7 @@ Two collectors and one publisher ran as separate processes for 24 hours, startin
 2026-12-14 00:22 UTC. Bluesky was read from its live stream, and `live_ema_v1` (a
 smoothed version of the live formula) ran in shadow. No failures were added on
 purpose. The shaded spans in the chart below are real source failures. The
-animation at the top of this page replays the same day.
+animation at the top of this page shows the same day.
 
 ![24 hours of real data: official, indicative and shadow values](docs/live.png)
 
