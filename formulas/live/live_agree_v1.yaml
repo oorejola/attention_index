@@ -1,0 +1,15 @@
+id: live_agree_v1
+parent: live_v1
+function: attention_index.formulas_extra.BASELINE_MOMENTUM
+params:
+  scale: 100
+  weights:
+    youtube_channel_views: 0.3
+    bluesky_posts: 0.3
+    wikipedia_views: 0.25
+    deezer_fans: 0.15
+  baseline_half_life_hours: 6
+  median_share: 0.5
+notes: >-
+  Half of the movement comes from the median score across inputs, so a move seen in
+  one source counts for less than one seen in several.

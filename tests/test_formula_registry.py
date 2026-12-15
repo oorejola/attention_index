@@ -314,6 +314,9 @@ def test_every_formula_function_is_pinned():
     assert sorted(registry.formula_functions()) == [
         'attention_index.formulas.WEIGHTED_LOG',
         'attention_index.formulas.WEIGHTED_LOG_EMA',
+        'attention_index.formulas_extra.BASELINE_MOMENTUM',
+        'attention_index.formulas_extra.NORMALIZED_LOG_EMA',
+        'attention_index.formulas_extra.WEIGHTED_LOG_TWAP',
     ]
 
 

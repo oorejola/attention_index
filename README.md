@@ -41,7 +41,7 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.12 is installed automaticall
 
 ```bash
 uv sync
-uv run pytest                                   # 354 tests, about 90 seconds
+uv run pytest                                   # 369 tests, about 90 seconds
 
 # Seven simulated days, three artists, with injected failures. About 25 seconds.
 uv run index run --fresh --days 7 --faults config/faults_demo.yaml \
@@ -322,6 +322,41 @@ on time. Earlier runs compared collection settings: the median age of the Bluesk
 at a tick was 170 s with plain polling, 17 s with a late second fetch and 5 s from the
 stream.
 
+### Other formulas on the same day
+
+Eight more formula versions were backtested on the stored 24 hours. Each sees only what
+was known at each tick, and all replay with zero mismatches. Three new functions in
+`attention_index/formulas_extra.py` cover them; the pipeline did not change.
+
+| Formula | What it changes | Tick volatility | Posts for +10 |
+|---|---|---|---|
+| `live_v1` | the live formula | 0.05 to 0.14% | 8 |
+| `live_ema_v1` | smoothed, 2-hour half-life | 0.01 to 0.02% | 1,090 |
+| `live_twap_v1` | time-weighted average of the last hour, for settlement | 0.03 to 0.07% | 56 |
+| `live_clip_v1` | each input scored against its own baseline, score capped | 0.02 to 0.10% | not reachable |
+| `live_agree_v1` | half the movement comes from the median across inputs | 0.03 to 0.08% | 18 |
+| `live_fresh_v1` | an input older than normal counts for less | 0.08 to 0.15% | 8 |
+| `live_rates_v1` | YouTube as views gained per day, not a running total | 0.13 to 0.45% | 8 |
+| `live_momentum_v1` | the five ideas above combined | 0.08 to 0.20% | not reachable |
+| `live_forum_v1` | Forum's published method on these sources | 0.003% | different scale |
+
+Volatility is the standard deviation of tick-to-tick change, as a range over the three
+artists. The last column is the extra Bluesky posts needed to move the smallest artist
+10 points within one tick.
+
+- **A cap and agreement between sources are the cheap wins.** Both lower volatility, and
+  with a cap no single input can move the index 10 points in one tick.
+- **Freshness weighting made it worse.** When Bluesky stalled, its weight fell and the
+  index jumped to the other inputs, then jumped back. Carrying the value is steadier.
+- **Rates are noisier on one day.** An hourly gain measured from a feed of 15 uploads
+  swings widely. It needs days of history and a longer smoothing window.
+- **`live_forum_v1`** follows `10 * [0.30 G + 0.70 (0.40 Y + 0.30 R + 0.30 X)]` over
+  `ln(1 + x)` with a 12-hour half-life, and a test reproduces the worked example in
+  Forum's docs. Wikipedia views stand in for Google Trends and Bluesky for Reddit and
+  X; engagement counts that are not collected are left out. It is an approximation.
+- **Not tried: counting distinct authors.** The stream stores post counts, not authors,
+  so this needs a new metric collected going forward.
+
 ### Freshness
 
 Computing the index takes well under a millisecond. How current a value is depends on
@@ -408,9 +443,9 @@ attention_index/
   store.py           SQLite schema; append-only tables
   snapshot.py        the single as-of rule
   scheduler.py worker.py ratelimit.py collector.py faults.py adapters/    collection
-  formulas.py registry.py runs.py metrics.py                              formulas, tracking
+  formulas.py formulas_extra.py registry.py runs.py metrics.py           formulas, tracking
   engine.py publisher.py replay.py                                        publishing, replay
   coordination.py supervisor.py status.py   heartbeats, watermarks, leases; processes
   app.py cli.py      wiring and the `index` command
-tests/               354 tests, none using the network
+tests/               369 tests, none using the network
 ```

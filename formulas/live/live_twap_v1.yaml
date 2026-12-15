@@ -1,0 +1,12 @@
+id: live_twap_v1
+parent: live_v1
+function: attention_index.formulas_extra.WEIGHTED_LOG_TWAP
+params:
+  scale: 100
+  weights:
+    youtube_channel_views: 0.3
+    bluesky_posts: 0.3
+    wikipedia_views: 0.25
+    deezer_fans: 0.15
+  window_hours: 1
+notes: live_v1 as a time-weighted average over the last hour, for settlement.

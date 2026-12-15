@@ -1,0 +1,15 @@
+id: live_clip_v1
+parent: live_v1
+function: attention_index.formulas_extra.BASELINE_MOMENTUM
+params:
+  scale: 100
+  weights:
+    youtube_channel_views: 0.3
+    bluesky_posts: 0.3
+    wikipedia_views: 0.25
+    deezer_fans: 0.15
+  baseline_half_life_hours: 6
+  clip: 0.1
+notes: >-
+  Each input is scored against its own trailing baseline and the score is capped, so
+  one input can add only so much in one move.

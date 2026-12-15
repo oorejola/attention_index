@@ -19,7 +19,7 @@ from attention_index.util.jsonutil import canonical_json, sha256_hex
 from attention_index.util.logging import initialize_logging
 from attention_index.util.timeutil import to_iso
 
-FORMULA_MODULES = ('attention_index.formulas',)
+FORMULA_MODULES = ('attention_index.formulas', 'attention_index.formulas_extra')
 PINS_PATH = posixpath.join(posixpath.dirname(__file__), 'formula_pins.json')
 
 _YAML_FIELDS = frozenset({'id', 'function', 'params', 'parent', 'author', 'notes'})

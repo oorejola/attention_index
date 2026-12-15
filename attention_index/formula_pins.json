@@ -6,5 +6,17 @@
   "attention_index.formulas.WEIGHTED_LOG_EMA": {
     "ast_hash": "aeda744297080492da1c98d0338ef8934999341e7d9ab5c05dd606e9818a93df",
     "code_version": "1"
+  },
+  "attention_index.formulas_extra.BASELINE_MOMENTUM": {
+    "ast_hash": "a0b4b3e83acf5bfd182791701755e605d8b5a80ac3cb1c4edf3d4ca650703bc8",
+    "code_version": "1"
+  },
+  "attention_index.formulas_extra.NORMALIZED_LOG_EMA": {
+    "ast_hash": "bcbac83da0953e526c7684c993e5b971ecf380f2f56dc9f7071619cf395d827f",
+    "code_version": "1"
+  },
+  "attention_index.formulas_extra.WEIGHTED_LOG_TWAP": {
+    "ast_hash": "84eb6cdbe943b32524f3c0db2f9a384050e67973272ff03ab002562d5c8f480e",
+    "code_version": "1"
   }
 }
