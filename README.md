@@ -4,9 +4,11 @@ A small, working data system for a tradable index built from sources that update
 different speeds. It collects three inputs per artist, computes an index, publishes a value
 every 15 minutes, and can reproduce any value it has ever published.
 
-**The default run and every test use synthetic, seeded data and call no external API.**
-A separate live profile runs the same pipeline on four free real sources
-(see [Live data](#live-data)).
+**The default run uses synthetic, seeded data, and no test calls an external API.**
+A separate live profile runs the same pipeline on four free real sources. Over 24 hours
+of real data it published 96 of 96 ticks per artist on time, with no process restarts
+and zero replay mismatches in 4,896 values, through two YouTube outages and a stream
+stall ([details](#a-24-hour-run-on-real-data)).
 
 ![Reddit outage: naive pipeline against this one](docs/outage.png)
 
@@ -17,8 +19,9 @@ source returns. A failed collection is never stored as zero: the database reject
 
 ![Two formula versions on the same inputs](docs/formulas.png)
 
-Changing the formula is a config file. A candidate runs in shadow on exactly the same
-inputs as the live formula, so the two can be compared before anything is switched.
+Changing the formula is a config file. A candidate runs in shadow (computed and stored
+beside the live formula, not published) on exactly the same inputs, so the two can be
+compared before anything is switched.
 
 ## The problem
 
@@ -41,7 +44,7 @@ Requires [uv](https://docs.astral.sh/uv/). Python 3.12 is installed automaticall
 
 ```bash
 uv sync
-uv run pytest                                   # 369 tests, about 90 seconds
+uv run pytest                                   # 379 tests, about 90 seconds
 
 # Seven simulated days, three artists, with injected failures. About 25 seconds.
 uv run index run --fresh --days 7 --faults config/faults_demo.yaml \
@@ -54,8 +57,9 @@ uv run python3 -m scripts.make_charts           # regenerate the two charts abov
 
 # The same pipeline as separate processes: two collectors and a publisher, on a clock
 # running 600 times faster than real time. Six simulated hours in about 40 seconds.
-uv run index up --fresh --speed 600 --hours 6 --collectors 2
-uv run index status                             # processes, leases, jobs, latest ticks
+uv run index --db out/up.db up --fresh --speed 600 --hours 6 --collectors 2 \
+    --feed published_up
+uv run index --db out/up.db status              # processes, leases, jobs, latest ticks
 uv run python3 -m scripts.chaos_demo            # kill processes mid-run, check nothing is lost
 ```
 
@@ -151,7 +155,7 @@ A formula is a pure function plus a config file. It cannot fetch data, read a cl
 write to storage.
 
 ```yaml
-# formulas/baseline_weights_v2.yaml
+# formulas/baseline_weights_v2.yaml (abridged)
 id: baseline_weights_v2
 parent: baseline_v1
 function: attention_index.formulas.WEIGHTED_LOG
@@ -176,7 +180,7 @@ uv run index promote baseline_ema_v1 --effective-at 2026-12-08T00:00:00Z   # dry
 ```
 
 `register` and `promote` are dry runs unless `--live` is passed. A promotion takes effect
-at a set future time, reports the step the index would take at the switch, and never
+at a set time after the latest published tick, reports the step the index would take at the switch, and never
 rewrites published values. A smoothed formula starts from the current unsmoothed value at
 the switch.
 
@@ -222,8 +226,8 @@ This was checked two ways:
   missing or repeated, the feed matches the database line for line, and every value
   replays exactly.
 - **One hour on real data**, two collectors and one publisher, with the stream-holding
-  collector and then the publisher killed mid-run: 12 official ticks and 180 indicative
-  values, all OK, zero replay mismatches. Waiting for the watermark delayed each tick
+  collector and then the publisher killed mid-run: 4 official ticks (12 values) and
+  180 one-minute indicative values, all OK, zero replay mismatches. Waiting for the watermark delayed each tick
   by less than a second.
 
 What each local piece stands for in production:
@@ -280,17 +284,19 @@ Nothing was injected; the shaded spans are real source failures.
 | | Result |
 |---|---|
 | Official ticks | 96 per artist, none missing, each published within a second of its time |
-| Tick status | 271 OK, 17 carried, 0 halted |
-| Indicative values (every minute) | 4,320: 4,027 OK, 293 carried |
+| Official values by status | 271 OK, 17 carried, 0 halted |
+| Indicative values (unofficial, every minute) | 4,320: 4,027 OK, 293 carried |
 | Collection jobs | 149 done, 10 failed (all YouTube) |
 | Process restarts | 0 |
 | Replay mismatches | 0 of 4,896 values |
-| Input age at a tick (median) | Bluesky 6 s, YouTube 30 min, Deezer 11 h, Wikipedia 36 h |
+| Input age at a tick (median) | Bluesky 6 s, YouTube 30 min, Deezer 11.5 h, Wikipedia 36 h |
 
 ```bash
-uv run python3 -m scripts.check_run --db out/live_stream.db --feed published_stream \
+uv run index --profile stream --db out/real_24h.db up --fresh --hours 24 \
+    --collectors 2 --shadow live_ema_v1 --feed published_real_24h
+uv run python3 -m scripts.check_run --db out/real_24h.db --feed published_real_24h \
     --config config/live --sources sources_stream.yaml
-uv run python3 -m scripts.make_live_chart --db out/live_stream.db   # the chart above
+uv run python3 -m scripts.make_live_chart --db out/real_24h.db    # the chart above
 ```
 
 `scripts/check_run.py` checks a finished or running database: every tick present once,
@@ -298,12 +304,14 @@ replay, feed files equal to the database, nothing collected twice, every input a
 before its tick, and every official value recomputed from the raw payloads by code that
 does not use the engine. All six passed, and the check fails on a tampered copy.
 
-- **YouTube answered 503 twice**, for 45 and 60 minutes. Retries ran out, the circuit
-  breaker opened, and 14 ticks carried the last view count with a flag. The breaker
-  closed by itself when YouTube recovered.
-- **The Bluesky stream disconnected four times** and resumed each time with no tick
-  affected. Once it stalled and fell 87 seconds behind, and the one tick in that window
-  was carried, not computed from a short count.
+- **YouTube answered 503 in two spells.** Retries ran out and the circuit breaker
+  opened. Fresh view counts were missing for 45 and 59 minutes, and 14 values over six
+  ticks carried the last count with a flag. The breaker closed at the next successful
+  fetch.
+- **The Bluesky stream dropped its connection 15 times** and resumed each time from its
+  last position with no tick affected. Once it stalled for about seven minutes. At the
+  one official tick in that window the count was six minutes old, and the tick was
+  carried for all three artists, not computed from a short count.
 - **Most movement is Bluesky.** The 24-hour post count ranged from 46 to 77 for the
   largest artist and 14 to 25 for the smallest, so one post moves the smallest artist's
   index by 1 to 2 points. The largest single move (4.9 points) was three posts.
@@ -311,56 +319,67 @@ does not use the engine. All six passed, and the check fails on a tampered copy.
   in the run, and moved one artist 3.8 points in a single tick.
 - **Smoothing removes most of that.** Tick-to-tick volatility was 0.6 to 1.1 points for
   `live_v1` and 0.1 to 0.2 for the shadow, at the cost of lagging real moves.
-- **The YouTube total is not a steady counter.** The feed lists the latest 15 uploads,
-  so the total falls when a new upload pushes an old one out.
+- **The YouTube total is not a steady counter.** It fell 10 times with the same 15
+  uploads listed, so YouTube's own counts go down as well as up. It would also fall
+  when a new upload pushes an old one out of the feed, which did not happen in this run.
 
-A one-hour run the day before had faults injected. The collector holding the stream was
-killed and restarted within a second. The publisher was paused across a tick and
-published it 101 seconds late, from the inputs known at the tick time and not the newer
-ones that had arrived. A publisher killed four seconds before a tick still published it
-on time. Earlier runs compared collection settings: the median age of the Bluesky input
-at a tick was 170 s with plain polling, 17 s with a late second fetch and 5 s from the
-stream.
+The one-hour run just before it (see
+[Running as separate processes](#running-as-separate-processes)) had faults injected.
+The collector holding the stream was killed and restarted within a second. The publisher
+was paused across a tick and published it 101 seconds late, from the inputs known at
+the tick time and not the newer ones that had arrived. A publisher killed four seconds
+before a tick still published it on time.
 
 ### Other formulas on the same day
 
-Eight more formula versions were backtested on the stored 24 hours. Each sees only what
-was known at each tick, and all replay with zero mismatches. Three new functions in
+Eight formula versions were backtested on the stored 24 hours: the live one, the
+shadow and six new ones. Each sees only what was known at each tick, and all replay with
+zero mismatches. Three new functions in
 `attention_index/formulas_extra.py` cover them; the pipeline did not change.
 
-| Formula | What it changes | Tick volatility | Posts for +10 |
+| Formula | What it changes | Tick volatility | Bluesky posts to move +10 |
 |---|---|---|---|
 | `live_v1` | the live formula | 0.05 to 0.14% | 8 |
 | `live_ema_v1` | smoothed, 2-hour half-life | 0.01 to 0.02% | 1,090 |
-| `live_twap_v1` | time-weighted average of the last hour, for settlement | 0.03 to 0.07% | 56 |
+| `live_twap_v1` | time-weighted average of the last hour, for settlement | 0.02 to 0.06% | not reachable |
 | `live_clip_v1` | each input scored against its own baseline, score capped | 0.02 to 0.10% | not reachable |
 | `live_agree_v1` | half the movement comes from the median across inputs | 0.03 to 0.08% | 18 |
-| `live_fresh_v1` | an input older than normal counts for less | 0.08 to 0.15% | 8 |
-| `live_rates_v1` | YouTube as views gained per day, not a running total | 0.13 to 0.45% | 8 |
-| `live_momentum_v1` | the five ideas above combined | 0.08 to 0.20% | not reachable |
-| `live_forum_v1` | Forum's published method on these sources | 0.003% | different scale |
+| `live_fresh_v1` | the score of an input older than normal counts for less | 0.06 to 0.14% | 8 |
+| `live_momentum_v1` | cap, agreement and freshness together | 0.02 to 0.06% | not reachable |
+| `live_forum_v1` | Forum's published method on these sources | 0.004% | n/a: its level is about 40, not 1,000 |
 
-Volatility is the standard deviation of tick-to-tick change, as a range over the three
-artists. The last column is the extra Bluesky posts needed to move the smallest artist
-10 points within one tick.
+Volatility is the standard deviation of tick-to-tick percentage change from 03:30 UTC
+(the baselines need a few hours to settle), as a range over the three artists. The last
+column is the extra Bluesky posts needed to move the smallest artist 10 points within
+one tick.
 
-- **A cap and agreement between sources are the cheap wins.** Both lower volatility, and
-  with a cap no single input can move the index 10 points in one tick.
-- **Freshness weighting made it worse.** When Bluesky stalled, its weight fell and the
-  index jumped to the other inputs, then jumped back. Carrying the value is steadier.
-- **Rates are noisier on one day.** An hourly gain measured from a feed of 15 uploads
-  swings widely. It needs days of history and a longer smoothing window.
+- **A cap and agreement between sources are the cheap wins.** Each lowers volatility,
+  and together they cut it by more than half without the lag of smoothing. With a cap,
+  no single input can move the index 10 points in one tick.
+- **Freshness weighting changed little.** Inputs were rarely stale, so it had almost
+  nothing to act on in one day.
+- **One day is too short to choose between them.** The baselines here use a 6-hour
+  half-life; a real version would use weeks.
 - **`live_forum_v1`** follows `10 * [0.30 G + 0.70 (0.40 Y + 0.30 R + 0.30 X)]` over
   `ln(1 + x)` with a 12-hour half-life, and a test reproduces the worked example in
-  Forum's docs. Wikipedia views stand in for Google Trends and Bluesky for Reddit and
-  X; engagement counts that are not collected are left out. It is an approximation.
-- **Not tried: counting distinct authors.** The stream stores post counts, not authors,
-  so this needs a new metric collected going forward.
+  Forum's docs. Wikipedia views stand in for Google Trends, the artist's channel for a
+  YouTube search, and Bluesky for Reddit and X; engagement counts the stream does not
+  provide are left out. It is an approximation, and its levels are not comparable with
+  Forum's.
+- **Tried and removed: YouTube as views gained per day.** Computed inside the formula,
+  it needs a warm-up before it has a rate, and the hourly gain from a feed of 15 uploads
+  is noisy. A rate belongs in collection, as a metric of its own.
+- **Distinct authors would have changed little.** The raw responses keep each post's
+  address, so authors were recounted for this day: 0 to 10% fewer than posts, and no
+  account posted more than three times. The recount also matched every stored post
+  count checked. It is not a metric yet, so no formula uses it.
 
 ### Freshness
 
 Computing the index takes well under a millisecond. How current a value is depends on
-when the sources are read, and three settings control that:
+when the sources are read, and three settings control that. In earlier one-hour runs the
+median age of the Bluesky input at a tick was 170 s with plain polling, 17 s with a late
+second fetch and 5 s from the stream.
 
 - **Late second fetch** (`refresh_lead_seconds`). A source is fetched early, leaving
   room for retries, and again seconds before the tick. The snapshot rule takes the
@@ -439,13 +458,15 @@ config/live/         the live profile: real artist ids, free sources, stream var
 formulas/            one YAML file per formula version (formulas/live/ for live data)
 docs/ARCHITECTURE.md the pipeline in detail, with diagrams
 attention_index/
+  models.py interfaces.py config.py    records, contracts, config loading
   runtime.py         clock and event loop shared by live and simulated runs
   store.py           SQLite schema; append-only tables
   snapshot.py        the single as-of rule
   scheduler.py worker.py ratelimit.py collector.py faults.py adapters/    collection
   formulas.py formulas_extra.py registry.py runs.py metrics.py           formulas, tracking
-  engine.py publisher.py replay.py                                        publishing, replay
+  engine.py publisher.py destination.py replay.py freshness.py           publishing, replay
   coordination.py supervisor.py status.py   heartbeats, watermarks, leases; processes
   app.py cli.py      wiring and the `index` command
-tests/               369 tests, none using the network
+scripts/             charts, the run checker (check_run.py), the kill-test demo
+tests/               379 tests, none using the network
 ```

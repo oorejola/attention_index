@@ -195,7 +195,7 @@ Two details matter:
 ## 4. Storage
 
 One SQLite file. Tables marked *append-only* have database triggers that reject UPDATE
-and DELETE; a correction is always a new row.
+and DELETE; a correction is always a new row. The diagram shows the main columns only.
 
 ```mermaid
 erDiagram
@@ -330,7 +330,7 @@ gantt
     dateFormat HH:mm
     axisFormat %H:%M
     title Which observation each input comes from at the 20:15 tick
-    section Bluesky (every 15 min)
+    section Bluesky (polling, every 15 min)
     collected 20:12, used          :done, 20:12, 3m
     section YouTube (hourly)
     collected 19:55, used          :done, 19:55, 20m
@@ -411,7 +411,7 @@ A formula is a pure function in code plus a YAML file of parameters.
 ```mermaid
 flowchart TD
     Y["formulas/baseline_ema_v1.yaml<br/>id, function path, params, parent"] -- "YAML" --> L["load + validate"]
-    C["formulas.py<br/>pure function + code_version"] --> L
+    C["formulas.py, formulas_extra.py<br/>pure function + code_version"] --> L
     PIN["formula_pins.json<br/>hash of each function's source"] -. "refuses code that changed<br/>without a new code_version" .-> L
     L --> H["formula_hash = sha256 of<br/>canonical JSON {function, code_version, params}"]
     H --> R[("formulas table<br/>immutable: same id with a<br/>different hash is refused")]
@@ -630,7 +630,7 @@ keep the same length in real time.
 | Snapshot rule | `snapshot.py` |
 | Tick status and computation | `engine.py` |
 | Publishing, feeds, catch-up, corrections | `publisher.py`, `destination.py` |
-| Formulas, registry, runs, comparison | `formulas.py`, `registry.py`, `runs.py`, `metrics.py` |
+| Formulas, registry, runs, comparison | `formulas.py`, `formulas_extra.py`, `formula_pins.json`, `registry.py`, `runs.py`, `metrics.py` |
 | Replay and explain | `replay.py` |
 | Freshness report | `freshness.py` |
 | Heartbeats, watermarks, leases, shared clock | `coordination.py` |

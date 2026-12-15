@@ -8,7 +8,7 @@
     "code_version": "1"
   },
   "attention_index.formulas_extra.BASELINE_MOMENTUM": {
-    "ast_hash": "a0b4b3e83acf5bfd182791701755e605d8b5a80ac3cb1c4edf3d4ca650703bc8",
+    "ast_hash": "25d440f78d513cc44a827dd1390e589443169b5b3e0ce17470542ebd400bb73b",
     "code_version": "1"
   },
   "attention_index.formulas_extra.NORMALIZED_LOG_EMA": {
@@ -16,7 +16,7 @@
     "code_version": "1"
   },
   "attention_index.formulas_extra.WEIGHTED_LOG_TWAP": {
-    "ast_hash": "84eb6cdbe943b32524f3c0db2f9a384050e67973272ff03ab002562d5c8f480e",
+    "ast_hash": "5d2f560f2f02c4d29dc4a621e9df4684eb6cc89ed1f4647852fb9072a604b342",
     "code_version": "1"
   }
 }

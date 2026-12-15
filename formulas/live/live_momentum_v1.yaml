@@ -11,14 +11,11 @@ params:
   baseline_half_life_hours: 6
   clip: 0.1
   median_share: 0.5
-  rate_metrics:
-    youtube_channel_views: 3
   stale_after_hours:
     youtube_channel_views: 1.25
-    bluesky_posts: 0.02
+    bluesky_posts: 0.05
     wikipedia_views: 60
     deezer_fans: 30
 notes: >-
-  All of the above together: rates, own baseline, capped scores, agreement between
-  sources and freshness weighting. The 6-hour baseline suits a one-day test; production
-  would use weeks.
+  Own baseline, capped scores, agreement between sources and freshness weighting
+  together. The 6-hour baseline suits a one-day test; production would use weeks.

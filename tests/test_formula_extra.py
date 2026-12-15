@@ -5,6 +5,7 @@ import math
 import pytest
 
 from attention_index import registry
+from attention_index.config import load_config
 from attention_index.formulas import WEIGHTED_LOG, MissingMetricError
 from attention_index.formulas_extra import (
     BASELINE_MOMENTUM,
@@ -52,11 +53,13 @@ def momentum_params(**options) -> dict:
     return params
 
 
-def test_every_live_formula_file_loads_and_validates():
+@pytest.mark.parametrize('sources', ['sources.yaml', 'sources_stream.yaml'])
+def test_every_live_formula_file_validates_against_the_live_sources(sources):
+    config = load_config('config/live', sources)
     specs = registry.load_all('formulas/live')
-    assert len(specs) == 9
+    assert len(specs) == 8
     for spec in specs:
-        registry.validate_spec(spec)
+        registry.validate_spec(spec, config)
 
 
 # ---- Forum's method -----------------------------------------------------
@@ -97,30 +100,33 @@ def test_normalized_log_divides_a_metric_before_the_log():
 # ---- Time-weighted average -----------------------------------------------------
 
 
+# A value counts from its own tick until the next, so a new level takes a full window
+# to come through and has no weight at the tick it first appears.
 def test_twap_is_the_average_of_the_last_hour():
     params = {'scale': 100, 'weights': {'a': 1.0}, 'window_hours': 1}
     low = 100 * math.log(1 + 10)
     high = 100 * math.log(1 + 50)
     series = [{'a': 10}] * 5 + [{'a': 50}] * 5
     values = run_series(WEIGHTED_LOG_TWAP, params, series)
-    assert values[4] == pytest.approx(low)
-    assert values[5] == pytest.approx(low + (high - low) / 4)
-    assert values[6] == pytest.approx(low + (high - low) / 2)
-    assert values[8] == pytest.approx(high)
+    assert values[0] == pytest.approx(low)
+    assert values[5] == pytest.approx(low)
+    assert values[6] == pytest.approx(low + (high - low) / 4)
+    assert values[7] == pytest.approx(low + (high - low) / 2)
+    assert values[9] == pytest.approx(high)
 
 
-def test_twap_weights_each_value_by_the_time_it_was_held():
+def test_twap_after_a_skipped_tick_still_covers_the_whole_window():
     params = {'scale': 100, 'weights': {'a': 1.0}, 'window_hours': 1}
-    first = WEIGHTED_LOG_TWAP.compute(make_snapshot(T0, {'a': 10}), {}, params)
-    # A tick was skipped: the second value stood for 30 minutes, the third for 15.
-    second = WEIGHTED_LOG_TWAP.compute(
-        make_snapshot(T0 + 2 * QUARTER, {'a': 20}), first.state, params
-    )
-    third = WEIGHTED_LOG_TWAP.compute(
-        make_snapshot(T0 + 3 * QUARTER, {'a': 50}), second.state, params
-    )
-    expected = (2 * math.log(21) + math.log(51)) / 3
-    assert third.value == pytest.approx(100 * expected)
+    state = {}
+    # Minutes before the last tick. The tick at 60 is skipped, so the value from 75
+    # was in force when the window opened.
+    for minutes, value in ((90, 10), (75, 20), (45, 1000), (30, 10), (15, 10), (0, 10)):
+        snapshot = make_snapshot(T0 - datetime.timedelta(minutes=minutes), {'a': value})
+        result = WEIGHTED_LOG_TWAP.compute(snapshot, state, params)
+        state = result.state
+    expected = (15 * math.log(21) + 15 * math.log(1001) + 30 * math.log(11)) / 60
+    assert result.value == pytest.approx(100 * expected)
+    assert len(state['points']) == 5
 
 
 # ---- Baseline and momentum -----------------------------------------------------
@@ -168,47 +174,71 @@ def test_a_sustained_move_passes_from_momentum_into_the_level():
     assert values[-1] - values[0] == pytest.approx(full, rel=1e-6)
 
 
-def test_a_running_total_enters_as_its_gain_per_day():
-    params = momentum_params(rate_metrics={'a': 3})
-    series = []
-    for hour in range(6):
-        series.append({'a': 1_000_000 + 500 * hour, 'b': 10, 'c': 10})
+def test_components_are_per_metric_and_sum_to_the_value():
+    params = momentum_params(clip=0.2, median_share=0.5, stale_after_hours={'b': 1})
+    series = [{'a': 100, 'b': 100, 'c': 100}, {'a': 150, 'b': 400, 'c': 90}]
     state = {}
     for index, values in enumerate(series):
-        snapshot = make_snapshot(T0 + index * HOUR, values)
+        snapshot = make_snapshot(T0 + index * QUARTER, values)
         result = BASELINE_MOMENTUM.compute(snapshot, state, params)
         state = result.state
-        if index == 0:
-            # No rate until the total has been seen twice: the input is left out.
-            assert 'a' not in result.components
-    assert state['rate']['a']['per_day'] == pytest.approx(500 * 24)
-    expected = 100 * (0.4 * math.log(1 + 12_000) + 0.6 * math.log(11))
-    assert result.value == pytest.approx(expected)
+    assert sorted(result.components) == ['a', 'b', 'c']
+    assert sum(result.components.values()) == pytest.approx(result.value, rel=1e-13)
 
 
-def test_a_fall_in_a_running_total_counts_as_no_gain():
-    params = momentum_params(rate_metrics={'a': 3})
-    series = [{'a': 1000, 'b': 1, 'c': 1}, {'a': 400, 'b': 1, 'c': 1}]
-    state = {}
-    for index, values in enumerate(series):
-        result = BASELINE_MOMENTUM.compute(
-            make_snapshot(T0 + index * HOUR, values), state, params
-        )
-        state = result.state
-    assert state['rate']['a']['per_day'] == 0.0
-
-
-def test_an_old_input_counts_for_less_in_the_movement():
-    series = [{'a': 100, 'b': 100, 'c': 100}, {'a': 100, 'b': 400, 'c': 100}]
+# Only the old input's own score is reduced: the other inputs count as before.
+def test_an_old_input_counts_for_less_and_the_others_are_unchanged():
+    start = {'a': 100, 'b': 100, 'c': 100}
     ages = {'b': datetime.timedelta(hours=3)}
-    fresh = run_series(BASELINE_MOMENTUM, momentum_params(), series, ages=ages)
-    aged = run_series(
-        BASELINE_MOMENTUM,
-        momentum_params(stale_after_hours={'b': 1}),
-        series,
-        ages=ages,
+    stale = momentum_params(stale_after_hours={'b': 1})
+    b_moves = [start, {'a': 100, 'b': 400, 'c': 100}]
+    fresh = run_series(BASELINE_MOMENTUM, momentum_params(), b_moves, ages=ages)
+    aged = run_series(BASELINE_MOMENTUM, stale, b_moves, ages=ages)
+    assert aged[1] - aged[0] == pytest.approx(0.25 * (fresh[1] - fresh[0]))
+    a_moves = [start, {'a': 400, 'b': 100, 'c': 100}]
+    assert run_series(BASELINE_MOMENTUM, stale, a_moves, ages=ages) == pytest.approx(
+        run_series(BASELINE_MOMENTUM, momentum_params(), a_moves, ages=ages)
     )
-    assert 0 < aged[1] - aged[0] < fresh[1] - fresh[0]
+
+
+@pytest.mark.parametrize(
+    'function, change',
+    [
+        ('BASELINE_MOMENTUM', {'baseline_half_life_hours': None}),
+        ('BASELINE_MOMENTUM', {'baseline_half_life_hours': 0}),
+        ('BASELINE_MOMENTUM', {'clip': -0.1}),
+        ('BASELINE_MOMENTUM', {'median_share': 7}),
+        ('BASELINE_MOMENTUM', {'stale_after_hours': {'a': 0}}),
+        ('BASELINE_MOMENTUM', {'stale_after_hours': {'typo': 1}}),
+        ('WEIGHTED_LOG_TWAP', {'window_hours': None}),
+        ('WEIGHTED_LOG_TWAP', {'window_hours': -1}),
+        ('NORMALIZED_LOG_EMA', {'divisors': {'a': 0}}),
+        ('NORMALIZED_LOG_EMA', {'half_life_hours': None}),
+    ],
+)
+def test_unusable_params_are_rejected_at_registration(function, change):
+    params = {
+        'scale': 100,
+        'weights': WEIGHTS,
+        'baseline_half_life_hours': 6,
+        'window_hours': 1,
+        'half_life_hours': 12,
+    }
+    for key in sorted(change):
+        if change[key] is None:
+            del params[key]
+        else:
+            params[key] = change[key]
+    spec = registry.make_spec(
+        'candidate',
+        'attention_index.formulas_extra.' + function,
+        params,
+        None,
+        None,
+        None,
+    )
+    with pytest.raises(registry.FormulaValidationError):
+        registry.validate_spec(spec)
 
 
 @pytest.mark.parametrize(
@@ -218,7 +248,7 @@ def test_an_old_input_counts_for_less_in_the_movement():
         (WEIGHTED_LOG_TWAP, {'scale': 100, 'weights': WEIGHTS, 'window_hours': 1}),
         (
             BASELINE_MOMENTUM,
-            momentum_params(clip=0.2, median_share=0.5, rate_metrics={'a': 3}),
+            momentum_params(clip=0.2, median_share=0.5, stale_after_hours={'a': 1}),
         ),
     ],
 )

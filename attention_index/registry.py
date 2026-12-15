@@ -14,6 +14,7 @@ import yaml
 
 from attention_index.config import Config
 from attention_index.interfaces import FormulaFunction, FormulaSpec
+from attention_index.models import Observation, ObsStatus, Snapshot
 from attention_index.store import Store
 from attention_index.util.jsonutil import canonical_json, sha256_hex
 from attention_index.util.logging import initialize_logging
@@ -21,6 +22,10 @@ from attention_index.util.timeutil import to_iso
 
 FORMULA_MODULES = ('attention_index.formulas', 'attention_index.formulas_extra')
 PINS_PATH = posixpath.join(posixpath.dirname(__file__), 'formula_pins.json')
+
+_POSITIVE_PARAMS = ('half_life_hours', 'baseline_half_life_hours', 'window_hours', 'clip')
+_PER_METRIC_PARAMS = ('divisors', 'stale_after_hours')
+_TRIAL_START = datetime.datetime(2000, 1, 1, tzinfo=datetime.UTC)
 
 _YAML_FIELDS = frozenset({'id', 'function', 'params', 'parent', 'author', 'notes'})
 _YAML_REQUIRED = ('id', 'function', 'params')
@@ -206,10 +211,55 @@ def _validate_params(spec: FormulaSpec):
                 )
     if 'scale' in params and not _is_number(params['scale']):
         raise FormulaValidationError(f"{prefix}: 'scale' is not a number")
-    if 'half_life_hours' in params:
-        half_life = params['half_life_hours']
-        if not _is_number(half_life) or half_life <= 0:
-            raise FormulaValidationError(f"{prefix}: 'half_life_hours' must be positive")
+    for key in _POSITIVE_PARAMS:
+        if key in params and (not _is_number(params[key]) or params[key] <= 0):
+            raise FormulaValidationError(f"{prefix}: '{key}' must be positive")
+    if 'median_share' in params:
+        share = params['median_share']
+        if not _is_number(share) or share < 0 or share > 1:
+            raise FormulaValidationError(f"{prefix}: 'median_share' must be in [0, 1]")
+    for key in _PER_METRIC_PARAMS:
+        if key not in params:
+            continue
+        values = params[key]
+        if not isinstance(values, dict):
+            raise FormulaValidationError(f"{prefix}: '{key}' must be a mapping")
+        for metric in sorted(values, key=str):
+            if metric not in params.get('weights', {}):
+                raise FormulaValidationError(
+                    f"{prefix}: '{key}' names '{metric}', which has no weight"
+                )
+            if not _is_number(values[metric]) or values[metric] <= 0:
+                raise FormulaValidationError(
+                    f"{prefix}: '{key}' for '{metric}' must be positive"
+                )
+
+
+# Runs the function on made-up inputs for a few ticks, so a missing or unusable
+# parameter is rejected at registration and not at the second live tick.
+def _trial_run(spec: FormulaSpec, function: FormulaFunction, required: frozenset):
+    prefix = f"formula '{spec.formula_id}'"
+    state = {}
+    for step in range(3):
+        as_of = _TRIAL_START + step * datetime.timedelta(minutes=15)
+        observations = {}
+        for metric in sorted(required):
+            observations[metric] = Observation(
+                None, None, None, 'trial', 'trial', metric, 10.0 + step, ObsStatus.OK,
+                as_of, as_of, as_of, False, None,
+            )  # fmt: skip
+        snapshot = Snapshot('trial', as_of, observations)
+        try:
+            result = function.compute(snapshot, state, spec.params)
+            state = json.loads(canonical_json(result.state))
+        except Exception as error:
+            raise FormulaValidationError(
+                f'{prefix}: params do not fit {spec.function}: {error!r}'
+            ) from error
+        if not _is_number(result.value):
+            raise FormulaValidationError(
+                f'{prefix}: {spec.function} returned {result.value!r} on trial inputs'
+            )
 
 
 # Raises FormulaValidationError. Returns the resolved function. The parent check needs
@@ -234,6 +284,7 @@ def validate_spec(spec: FormulaSpec, config: Config | None = None) -> FormulaFun
         raise FormulaValidationError(
             f'{prefix}: params do not fit {spec.function}: {error!r}'
         ) from error
+    _trial_run(spec, function, required)
     if config is not None:
         known = config.metric_sources()
         for metric in sorted(required):

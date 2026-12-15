@@ -11,7 +11,7 @@ params:
   baseline_half_life_hours: 6
   stale_after_hours:
     youtube_channel_views: 1.25
-    bluesky_posts: 0.02
+    bluesky_posts: 0.05
     wikipedia_views: 60
     deezer_fans: 30
-notes: An input older than its normal age counts for less in the movement.
+notes: The score of an input older than its normal age counts for less.
