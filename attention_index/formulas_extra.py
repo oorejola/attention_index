@@ -55,7 +55,7 @@ def _normalized_log_components(formula: str, snapshot: Snapshot, params: dict) -
     return components
 
 
-# The shape of Forum's published method: each input is divided by a constant, logged and
+# A platform-grouped method: each input is divided by a constant, logged and
 # weighted, and the sum is smoothed with a half-life in hours.
 def _normalized_log_ema(
     snapshot: Snapshot, prev_state: dict, params: dict

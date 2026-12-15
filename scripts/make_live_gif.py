@@ -1,0 +1,173 @@
+import argparse
+import bisect
+import datetime
+import os
+import posixpath
+import sys
+
+import matplotlib
+
+matplotlib.use('Agg')
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation, PillowWriter
+
+from attention_index.config import load_config
+from attention_index.store import Store
+from attention_index.util.logging import initialize_logging
+from scripts import make_live_chart as chart
+
+# Replays one real-data run as an animation: the one-minute indicative value draws the
+# line, the official tick steps every 15 minutes, and the dot turns amber while a tick
+# is carried.
+#
+#     uv run python3 -m scripts.make_live_gif --db out/real_24h.db
+
+_AMBER = '#d98f00'
+_HOLD_SECONDS = 3
+
+
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description='Animate a real-data run')
+    parser.add_argument('--db', required=True)
+    parser.add_argument('--out', default='docs/live.gif')
+    parser.add_argument('--config', default='config/live')
+    parser.add_argument('--step-minutes', type=int, default=5)
+    parser.add_argument('--fps', type=int, default=20)
+    return parser.parse_args(argv[1:])
+
+
+class _Panel:
+    def __init__(self, axis, name: str, fast: tuple, official: tuple):
+        self._fast_times, self._fast_values, _ = fast
+        self._times, self._values, self._statuses = official
+        self._fast_line = axis.plot([], [], color=chart._BLUE_LIGHT, linewidth=1.2)[0]
+        self._line = axis.plot(
+            [], [], color=chart._BLUE, linewidth=2, drawstyle='steps-post'
+        )[0]
+        self._dot = axis.plot([], [], marker='o', markersize=7, color=chart._BLUE)[0]
+        self._label = axis.text(
+            0, 0, '', fontsize=10, color=chart._INK, fontweight='bold', va='center'
+        )
+        low = min(self._fast_values + self._values)
+        high = max(self._fast_values + self._values)
+        margin = (high - low) * 0.12
+        axis.set_ylim(low - margin, high + margin)
+        axis.text(
+            0.0,
+            1.04,
+            name,
+            transform=axis.transAxes,
+            fontsize=10.5,
+            color=chart._INK,
+            fontweight='bold',
+        )
+        for side in ('top', 'right', 'left'):
+            axis.spines[side].set_visible(False)
+        axis.spines['bottom'].set_color(chart._AXIS)
+        axis.grid(axis='y', color=chart._GRID, linewidth=0.8)
+        axis.set_axisbelow(True)
+        axis.tick_params(colors=chart._INK_SECONDARY, labelsize=9, length=0)
+        axis.ticklabel_format(axis='y', useOffset=False)
+
+    @property
+    def artists(self) -> list:
+        return [self._fast_line, self._line, self._dot, self._label]
+
+    def draw(self, now: datetime.datetime):
+        fast_count = bisect.bisect_right(self._fast_times, now)
+        count = bisect.bisect_right(self._times, now)
+        self._fast_line.set_data(
+            self._fast_times[:fast_count], self._fast_values[:fast_count]
+        )
+        # The official value holds until the next tick, so the step runs up to now.
+        self._line.set_data(
+            self._times[:count] + [now], self._values[:count] + [self._values[count - 1]]
+        )
+        color = chart._BLUE
+        text = f'  {self._values[count - 1]:,.1f}'
+        if self._statuses[count - 1] == 'CARRIED':
+            color = _AMBER
+            text += '  carried'
+        self._dot.set_data([now], [self._values[count - 1]])
+        self._dot.set_color(color)
+        self._label.set_position((mdates.date2num(now), self._values[count - 1]))
+        self._label.set_text(text)
+
+
+def _frame_times(begin, end, step_minutes: int, fps: int) -> list:
+    times = []
+    now = begin
+    while now < end:
+        times.append(now)
+        now += datetime.timedelta(minutes=step_minutes)
+    for _ in range(_HOLD_SECONDS * fps):
+        times.append(end)
+    return times
+
+
+def _main(args: argparse.Namespace) -> int:
+    names = {}
+    for artist in load_config(args.config).artists:
+        names[artist.artist_id] = artist.name
+    store = Store(args.db)
+    live = chart._run_id(store, 'LIVE')
+    indicative = chart._run_id(store, 'INDICATIVE')
+    artists = store.conn.execute(
+        'SELECT artist, MAX(value) FROM index_values WHERE run_id = ? GROUP BY artist '
+        'ORDER BY 2 DESC',
+        (live,),
+    ).fetchall()
+
+    figure, axes = plt.subplots(
+        len(artists), 1, figsize=(9, 2.1 * len(artists) + 1.1), dpi=80, sharex=True
+    )
+    panels = []
+    begin = None
+    end = None
+    for index, row in enumerate(artists):
+        official = chart._series(store, live, row[0])
+        fast = chart._series(store, indicative, row[0])
+        panels.append(_Panel(axes[index], names.get(row[0], row[0]), fast, official))
+        begin = official[0][0]
+        end = official[0][-1]
+    store.close()
+
+    # Room on the right for the value label beside the dot.
+    axes[-1].set_xlim(begin, end + (end - begin) * 0.13)
+    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter('%H:%M'))
+    figure.suptitle(
+        'Attention index on real data, one day replayed',
+        x=0.07,
+        ha='left',
+        fontsize=13,
+        color=chart._INK,
+        fontweight='bold',
+    )
+    clock = figure.text(0.07, 0.915, '', fontsize=10, color=chart._INK_SECONDARY)
+    figure.tight_layout(rect=(0.03, 0, 1, 0.91))
+
+    def update(now: datetime.datetime) -> list:
+        changed = [clock]
+        clock.set_text(
+            now.strftime('%d %b %Y %H:%M UTC')
+            + '   Official tick every 15 minutes; the thin line is the one-minute value.'
+        )
+        for panel in panels:
+            panel.draw(now)
+            changed.extend(panel.artists)
+        return changed
+
+    frames = _frame_times(begin, end, args.step_minutes, args.fps)
+    animation = FuncAnimation(figure, update, frames=frames, blit=False)
+    os.makedirs(posixpath.dirname(args.out), exist_ok=True)
+    animation.save(args.out, writer=PillowWriter(fps=args.fps))
+    plt.close(figure)
+    print(f'wrote {args.out} ({len(frames)} frames)')
+    return 0
+
+
+if __name__ == '__main__':
+    initialize_logging()
+    args0 = _parse_args(sys.argv)
+    sys.exit(_main(args0))

@@ -13,7 +13,7 @@ stall ([details](#a-24-hour-run-on-real-data)).
 ![Reddit outage: naive pipeline against this one](docs/outage.png)
 
 When a source goes down, a naive pipeline keeps publishing and the index falls about 150
-points on a number that is simply wrong. This pipeline carries the last good value forward
+points on a number that is wrong. This pipeline carries the last good value forward
 with a flag, stops publishing when that value is too old to trust, and resumes when the
 source returns. A failed collection is never stored as zero: the database rejects it.
 
@@ -103,7 +103,8 @@ Storage is SQLite, for its transactions and unique constraints. The schema moves
 Postgres unchanged in shape.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has a diagram per part and the format of
-everything passed between them.
+everything passed between them. [docs/system.png](docs/system.png) puts the whole system
+on one page, with the file that implements each part.
 
 ## Three questions the design answers
 
@@ -179,9 +180,9 @@ uv run index compare 4 5 --jump-at 2026-12-04T14:00:00Z
 uv run index promote baseline_ema_v1 --effective-at 2026-12-08T00:00:00Z   # dry run
 ```
 
-`register` and `promote` are dry runs unless `--live` is passed. A promotion takes effect
-at a set time after the latest published tick, reports the step the index would take at the switch, and never
-rewrites published values. A smoothed formula starts from the current unsmoothed value at
+`register` and `promote` are dry runs unless `--live` is passed. A promotion takes
+effect at a set time after the latest published tick, reports the step the index would
+take at the switch, and never rewrites published values. A smoothed formula starts from the current unsmoothed value at
 the switch.
 
 Comparison of the two formulas in the chart above, for the same artist and data:
@@ -268,6 +269,8 @@ What is free (checked 2026-12-12):
 The live metrics are not the three inputs of the baseline formula, so live runs use their
 own formula version, `formulas/live/live_v1.yaml`. Its weights are starting values, and
 live index levels are not comparable to the simulated ones.
+[docs/data_flow.png](docs/data_flow.png) shows what is collected, what is stored and
+which metrics each formula uses.
 
 **Swapping a source** is an edit to one block of `config/live/sources.yaml`: the `adapter`
 line names the class to load. A new source is one adapter file (a `fetch` method and a
@@ -280,6 +283,7 @@ pure `metrics_from_payload` parser) plus one config block.
 Two collectors and one publisher ran as separate processes for 24 hours (2026-12-14
 00:22 UTC onwards), with Bluesky read from its stream and `live_ema_v1` in shadow.
 Nothing was injected; the shaded spans are real source failures.
+[docs/live.gif](docs/live.gif) replays the day as an animation.
 
 | | Result |
 |---|---|
@@ -346,7 +350,7 @@ zero mismatches. Three new functions in
 | `live_agree_v1` | half the movement comes from the median across inputs | 0.03 to 0.08% | 18 |
 | `live_fresh_v1` | the score of an input older than normal counts for less | 0.06 to 0.14% | 8 |
 | `live_momentum_v1` | cap, agreement and freshness together | 0.02 to 0.06% | not reachable |
-| `live_forum_v1` | Forum's published method on these sources | 0.004% | n/a: its level is about 40, not 1,000 |
+| `live_grouped_v1` | inputs grouped by platform: 30% search interest, 70% social | 0.004% | n/a: its level is about 40, not 1,000 |
 
 Volatility is the standard deviation of tick-to-tick percentage change from 03:30 UTC
 (the baselines need a few hours to settle), as a range over the three artists. The last
@@ -360,19 +364,18 @@ one tick.
   nothing to act on in one day.
 - **One day is too short to choose between them.** The baselines here use a 6-hour
   half-life; a real version would use weeks.
-- **`live_forum_v1`** follows `10 * [0.30 G + 0.70 (0.40 Y + 0.30 R + 0.30 X)]` over
-  `ln(1 + x)` with a 12-hour half-life, and a test reproduces the worked example in
-  Forum's docs. Wikipedia views stand in for Google Trends, the artist's channel for a
-  YouTube search, and Bluesky for Reddit and X; engagement counts the stream does not
-  provide are left out. It is an approximation, and its levels are not comparable with
-  Forum's.
+- **`live_grouped_v1` is a different design**, with inputs grouped by platform:
+  `10 * [0.30 G + 0.70 (0.40 Y + 0.30 R + 0.30 X)]` over `ln(1 + x)`, where G is search
+  interest and Y, R, X are YouTube, Reddit and X, smoothed with a 12-hour half-life.
+  Here Wikipedia views stand in for search interest, the artist's channel for a YouTube
+  search, and Bluesky for Reddit and X, so it approximates the design and reproduces
+  no published index ([diagram](docs/grouped_method_live.mmd)).
 - **Tried and removed: YouTube as views gained per day.** Computed inside the formula,
   it needs a warm-up before it has a rate, and the hourly gain from a feed of 15 uploads
   is noisy. A rate belongs in collection, as a metric of its own.
 - **Distinct authors would have changed little.** The raw responses keep each post's
   address, so authors were recounted for this day: 0 to 10% fewer than posts, and no
-  account posted more than three times. The recount also matched every stored post
-  count checked. It is not a metric yet, so no formula uses it.
+  account posted more than three times. It is not a metric yet, so no formula uses it.
 
 ### Freshness
 
@@ -456,7 +459,7 @@ with whoever owns the formula.
 config/              artists, sources (cadence, limits, age thresholds), demo fault plan
 config/live/         the live profile: real artist ids, free sources, stream variant
 formulas/            one YAML file per formula version (formulas/live/ for live data)
-docs/ARCHITECTURE.md the pipeline in detail, with diagrams
+docs/                ARCHITECTURE.md (the pipeline in detail), diagrams, charts
 attention_index/
   models.py interfaces.py config.py    records, contracts, config loading
   runtime.py         clock and event loop shared by live and simulated runs

@@ -2,6 +2,7 @@
 
 The whole pipeline, one diagram per part, with what is passed between parts and in
 which format. Sections 1 to 9 describe the pipeline as one process; section 10 splits it.
+[system.png](system.png) shows all of it on one page.
 
 ## 0. Formats at a glance
 
@@ -155,7 +156,7 @@ flowchart LR
 ```
 
 The safety fetch leaves room for retries. The late fetch makes the data fresh. No rule
-chooses between them: the snapshot (section 5) simply takes the newest one that arrived
+chooses between them: the snapshot (section 5) takes the newest one that arrived
 in time.
 
 ## 3. Collection by stream
@@ -188,7 +189,7 @@ flowchart TD
 Two details matter:
 
 - The observation's `window_end` is the **stream's own time** of its last message. If the
-  stream stalls, inputs simply get older and the normal CARRIED and HALTED rules apply.
+  stream stalls, inputs get older and the normal CARRIED and HALTED rules apply.
 - Because the output is ordinary observation rows, nothing downstream knows or cares
   whether a source is polled or streamed.
 
@@ -297,6 +298,8 @@ Append-only: `raw_responses`, `observations`, `formulas`, `promotions`, `index_v
 
 The chain `index_values → index_inputs → observations → raw_responses` is the lineage:
 from any published number you can walk back to the exact bytes a source returned.
+[data_flow.png](data_flow.png) draws that chain for the real-data profile, with the
+metrics each formula uses.
 
 ## 5. Lining sources up in time: the snapshot
 
@@ -339,6 +342,9 @@ gantt
     section Tick
     20:15 tick                     :milestone, 20:15, 0m
 ```
+
+Wikipedia, the fourth live input, is left out of the chart: its figure is daily and
+usually more than a day old.
 
 ## 6. Computing and publishing one tick
 

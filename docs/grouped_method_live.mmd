@@ -1,0 +1,32 @@
+flowchart LR
+    %% The same method on the free sources this project collects (formula live_grouped_v1).
+    %% Orange boxes are substitutions; the grey box is collected but not used.
+    subgraph Sources["Sources and metric weights"]
+        WK["<b>Wikipedia pageviews</b>, for Google Trends<br/>free API, daily, about one day behind<br/>wikipedia_views: 1.00"]
+        YT["<b>YouTube channel RSS</b>, for YouTube search<br/>the artist's own channel, latest 15 uploads, hourly<br/>uploads_24h 0.526 · channel_views 0.316 · channel_ratings 0.158<br/><i>comments: not collected</i>"]
+        BS["<b>Bluesky stream</b>, for Reddit and X<br/>posts naming the artist in the last 24 h, every 30 s<br/>bluesky_posts: 1.00, no cap<br/><i>replies, reposts, likes: not provided by the stream</i>"]
+        DZ["<b>Deezer</b><br/>daily fan count<br/><i>not used by this formula</i>"]
+    end
+
+    WK --> G["<b>G</b><br/>ln(views + 1)"]
+    YT --> Y["<b>Y</b><br/>weighted sum of ln(x / 96 + 1)"]
+    BS --> RX["<b>R and X</b><br/>ln(posts / 96 + 1)"]
+
+    G -- "0.30" --> RAW
+    Y -- "0.28" --> RAW
+    RX -- "0.42" --> RAW
+
+    RAW["<b>Raw index</b><br/>10 · [0.30 G + 0.70 (0.40 Y + 0.30 R + 0.30 X)]"]
+    RAW --> EMA["<b>Smoothing</b><br/>12-hour half-life<br/>a = 1 − 2^(−dt / 12)<br/>EMA += a · (Raw − EMA)"]
+    EMA --> OUT(["<b>Index value</b><br/>every 15 minutes"])
+
+    classDef swapped fill:#fdf1dc,stroke:#c2570c,color:#1a1a1a
+    classDef unused fill:#eef0f2,stroke:#9aa3ad,color:#666666
+    classDef score fill:#eef0f2,stroke:#9aa3ad,color:#1a1a1a
+    classDef calc fill:#fdf1dc,stroke:#9aa3ad,color:#1a1a1a
+    classDef out fill:#e6f4ea,stroke:#9aa3ad,color:#1a1a1a
+    class WK,YT,BS swapped
+    class DZ unused
+    class G,Y,RX score
+    class RAW,EMA calc
+    class OUT out

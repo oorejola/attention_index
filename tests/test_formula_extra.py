@@ -62,13 +62,13 @@ def test_every_live_formula_file_validates_against_the_live_sources(sources):
         registry.validate_spec(spec, config)
 
 
-# ---- Forum's method -----------------------------------------------------
+# ---- Grouped method -----------------------------------------------------
 
 
-# The worked example in docs.forum.market/guide/mechanics: platform scores Y 6.26,
+# A worked example for the grouped method: platform scores Y 6.26,
 # R 5.52, X 5.27 and G 7.47 give a raw index of 62.6, and a previous value of 45.2
 # becomes 45.69 half an hour later.
-def test_normalized_log_ema_reproduces_the_worked_example_in_forums_docs():
+def test_normalized_log_ema_reproduces_a_worked_example_of_the_grouped_method():
     scores = {'g': 7.47, 'y': 6.26, 'r': 5.52, 'x': 5.27}
     values = {}
     for metric in sorted(scores):

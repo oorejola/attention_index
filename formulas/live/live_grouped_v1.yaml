@@ -1,4 +1,4 @@
-id: live_forum_v1
+id: live_grouped_v1
 function: attention_index.formulas_extra.NORMALIZED_LOG_EMA
 params:
   scale: 10
@@ -8,14 +8,14 @@ params:
     youtube_channel_views: 0.0884
     youtube_channel_ratings: 0.0442
     bluesky_posts: 0.42              # stands in for Reddit (0.21) and X (0.21)
-  divisors:                          # YouTube, Reddit and X metrics are divided by 96
+  divisors:                          # social metrics are divided by 96
     bluesky_posts: 96
     youtube_uploads_24h: 96
     youtube_channel_views: 96
     youtube_channel_ratings: 96
   half_life_hours: 12
 notes: >-
-  Forum's published general method (docs.forum.market/guide/mechanics) on the free
-  sources: 10 * [0.30 G + 0.70 (0.40 Y + 0.30 R + 0.30 X)] over ln(1 + x), smoothed with
-  a 12-hour half-life. Engagement counts the stream does not provide (comments, replies,
-  reposts) are left out and each platform's weights rescaled.
+  A platform-grouped method on the free sources: 10 * [0.30 G + 0.70 (0.40 Y + 0.30 R +
+  0.30 X)] over ln(1 + x), where G is search interest and Y, R, X are social platforms,
+  smoothed with a 12-hour half-life. Engagement counts the stream does not provide
+  (comments, replies, reposts) are left out and each platform's weights rescaled.
