@@ -8,9 +8,11 @@ result. This check is called replay.
 
 ![An animation of 24 hours of real data: the index for each artist, minute by minute](docs/live.gif)
 
-*An animation of the 24-hour run on real data. The line is the one-minute value, the
-steps are the official value every 15 minutes, and the dot turns amber while a
-value is carried.*
+*An animation of the 24-hour run on real data. Both lines are the same formula. The
+dark blue steps are the official value, published every 15 minutes and held until the
+next one. The thin light blue line is the same formula recomputed every minute, which
+shows what happened between official values. Amber shading marks the times when the
+value was carried, which means an input was not refreshed in time.*
 
 ## Results
 
@@ -561,3 +563,7 @@ attention_index/
 scripts/             charts, the run checker (check_run.py), the kill-test demo
 tests/               379 tests, none using the network
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

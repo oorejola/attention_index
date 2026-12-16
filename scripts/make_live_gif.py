@@ -11,6 +11,7 @@ matplotlib.use('Agg')
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
+from matplotlib.patches import Rectangle
 
 from attention_index.config import load_config
 from attention_index.store import Store
@@ -18,8 +19,8 @@ from attention_index.util.logging import initialize_logging
 from scripts import make_live_chart as chart
 
 # Replays one real-data run as an animation: the one-minute indicative value draws the
-# line, the official tick steps every 15 minutes, and the dot turns amber while a tick
-# is carried.
+# line, the official tick steps every 15 minutes, and while a tick is carried the dot
+# turns amber and the span is shaded.
 #
 #     uv run python3 -m scripts.make_live_gif --db out/real_24h.db
 #
@@ -65,6 +66,21 @@ class _Panel:
         self._label = axis.text(
             0, 0, '', fontsize=10, color=chart._INK, fontweight='bold', va='center'
         )
+        self._bands = []
+        for begin, end in _carried_spans(self._times, self._statuses):
+            # x in data units, y across the whole panel.
+            band = Rectangle(
+                (mdates.date2num(begin), 0),
+                0,
+                1,
+                transform=axis.get_xaxis_transform(),
+                color=chart._BAND_CARRIED,
+                alpha=0.22,
+                linewidth=0,
+                zorder=0,
+            )
+            axis.add_patch(band)
+            self._bands.append((begin, end, band))
         low = min(self._fast_values + self._values)
         high = max(self._fast_values + self._values)
         margin = (high - low) * 0.12
@@ -88,7 +104,10 @@ class _Panel:
 
     @property
     def artists(self) -> list:
-        return [self._fast_line, self._line, self._dot, self._label]
+        found = [self._fast_line, self._line, self._dot, self._label]
+        for _, _, band in self._bands:
+            found.append(band)
+        return found
 
     def draw(self, now: datetime.datetime):
         fast_count = bisect.bisect_right(self._fast_times, now)
@@ -100,6 +119,10 @@ class _Panel:
         self._line.set_data(
             self._times[:count] + [now], self._values[:count] + [self._values[count - 1]]
         )
+        for begin, end, band in self._bands:
+            # Each band grows with the clock until its span is over.
+            reached = max(begin, min(now, end))
+            band.set_width(mdates.date2num(reached) - mdates.date2num(begin))
         color = self._color
         text = f'  {self._values[count - 1]:,.1f}'
         if self._statuses[count - 1] == 'CARRIED':
@@ -109,6 +132,20 @@ class _Panel:
         self._dot.set_color(color)
         self._label.set_position((mdates.date2num(now), self._values[count - 1]))
         self._label.set_text(text)
+
+
+def _carried_spans(times: list, statuses: list) -> list:
+    spans = []
+    begin = None
+    for index, status in enumerate(statuses):
+        if status == 'CARRIED' and begin is None:
+            begin = times[index]
+        if status != 'CARRIED' and begin is not None:
+            spans.append((begin, times[index]))
+            begin = None
+    if begin is not None:
+        spans.append((begin, times[-1]))
+    return spans
 
 
 def _frame_times(begin, end, step_minutes: int, fps: int) -> list:
@@ -151,7 +188,7 @@ def _main(args: argparse.Namespace) -> int:
     color = chart._BLUE
     stepped = False
     title = 'Attention index on real data, one day'
-    legend = 'Official tick every 15 minutes; the thin line is the one-minute value.'
+    legend = 'Official value every 15 min. Thin line: every minute. Amber: carried.'
     out = args.out
     if out is None:
         out = 'docs/live.gif'
@@ -162,12 +199,12 @@ def _main(args: argparse.Namespace) -> int:
             return 1
         color = chart._ORANGE
         title = f'Formula {args.formula} on real data, one day'
-        legend = 'One value every 15 minutes.'
+        legend = 'One value every 15 min. Amber: carried.'
         behind = None
         if not args.no_reference:
             behind = live
             stepped = True
-            legend += f' The thin line is the live formula, {_formula_of(store, live)}.'
+            legend += f' Thin line: the live formula, {_formula_of(store, live)}.'
         if args.out is None:
             out = posixpath.join('out', 'gifs', args.formula + '.gif')
     artists = store.conn.execute(
